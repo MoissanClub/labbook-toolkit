@@ -1,0 +1,16 @@
+# A bounded period of physical robot access.
+id: SESSION-YYYYMMDD-NNN
+date: YYYY-MM-DD
+owner: ""
+participants: []
+location_label: "" # non-sensitive human label if useful
+experiments: []
+status: planned # planned|active|capture|review|closed
+capture:
+  method: live # live|retrospective|mixed
+  sources: [] # e.g. codex_session, claude_session, git, filesystem, telemetry, operator_recollection
+  coverage: unknown # complete|partial|unknown
+  known_gaps: []
+runs: []
+agent_sessions: []
+notes: ""
