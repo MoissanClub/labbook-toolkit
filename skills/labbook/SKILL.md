@@ -52,6 +52,30 @@ Classify current work as one or more of:
 
 Read the corresponding file in `workflows/`. Retrospective capture follows `retrospective-capture.md` and is distinct from post-lab analysis.
 
+## Capture simulation and hardware reproduction inputs
+
+For an experimental simulation or physical run, follow
+[reproducibility capture](workflows/reproducibility-capture.md) and use the
+[run template](schemas/run.yaml). Record the exact scene, effective
+settings, initial state, and input/output traces for simulation. For a
+physical run, capture the actual setup, commands, and measurements and
+link its simulation counterpart when available. Preserve evidence hashes
+and capture gaps before interpreting results. For replay, preserve both the
+source and simulation clocks, actual physics steps per command, and whether
+each observation was taken before or after the command. Report initial and
+final measured positions per trace segment. Verify reproduction on the
+original stepping schedule and use a separately identified source-time
+replay when comparing to hardware.
+
+## Replay recorded joint poses in MuJoCo
+
+Use [the joint replay tool](scripts/replay_joint_positions.py) for a
+calibration review that sends timestamped joint targets directly to
+MuJoCo position actuators and evaluates simulated positions at the trace timestamps. It accepts a named-joint CSV or an exported trajectory-plan
+JSON. Use the original trace when available and preserve its provenance.
+See [joint replay usage](workflows/joint-replay.md) for input fields,
+name mapping, and the distinction between pose playback and tracking tests.
+
 ## Fundamental rules
 
 ### 1. Reference sources of truth; do not duplicate them
