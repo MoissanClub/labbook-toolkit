@@ -76,6 +76,14 @@ JSON. Use the original trace when available and preserve its provenance.
 See [joint replay usage](workflows/joint-replay.md) for input fields,
 name mapping, and the distinction between pose playback and tracking tests.
 
+## Prepare a physical Unitree G1-29 arm replay
+
+Use [the physical arm replay tool](scripts/replay_unitree_g1.py) to turn
+a named-joint trace into a reviewable offline plan. Follow the
+[hardware workflow](workflows/unitree-g1-replay.md) for the matched URDF,
+approved contract, simulation rehearsal, and one-segment execution on the
+robot host. The operator confirms the phase changes at the terminal. A local plan or passing simulation does not authorize motion.
+
 ## Fundamental rules
 
 ### 1. Reference sources of truth; do not duplicate them
