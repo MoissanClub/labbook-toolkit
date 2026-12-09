@@ -18,3 +18,8 @@ Prioritize tests by information value, dependency order, and physical necessity.
 Prepare a **minimum useful experiment** so the session still produces knowledge if the main objective fails.
 
 Before lab time, verify logging/video/telemetry, dependencies, configuration, rollback path, and known-safe baseline where applicable. Flag unreviewed high-risk control changes.
+
+Prepare [reproducibility capture](reproducibility-capture.md) before testing.
+Record the reference trace and comparison criteria, identify the corresponding
+scene and physical setup, and verify that commands and observations can be
+aligned on recorded clocks.

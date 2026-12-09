@@ -17,3 +17,8 @@ When troubleshooting, agents may propose hypotheses and make authorized code cha
 Preserve failed runs and negative evidence.
 
 Do not let lab-book automation authorize robot actuation. Physical execution follows the robot project's separate safety controls and human authorization.
+
+For experimental runs, follow [reproducibility capture](reproducibility-capture.md).
+Save the effective scene and initial state for simulation, or the actual setup
+and measured initial state for hardware. Before closing out, verify that the
+command and observed-state streams cover the intended interval.

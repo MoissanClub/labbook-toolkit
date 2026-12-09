@@ -59,3 +59,7 @@ If reconstruction discovers an earlier measurement/decoder/interpretation error,
 ## Stop boundary
 
 Do not perform a broad root-cause analysis during retrospective capture. Once the session is safely preserved, leave deeper reasoning for post-lab review and `analysis.md`.
+
+Apply [reproducibility capture](reproducibility-capture.md) to recovered evidence.
+Identify reconstructed settings and preserve gaps in the scene, initial state,
+setup, or traces.

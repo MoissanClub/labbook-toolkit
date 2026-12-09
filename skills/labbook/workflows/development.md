@@ -10,3 +10,7 @@ Use for ideation, implementation, simulation, and debugging away from physical h
 6. Leave explicit questions for the next pre-lab plan.
 
 Do not create physical-run records for ordinary development/simulation unless they are genuinely useful as experimental evidence.
+
+For simulation runs that produce experimental evidence, use a run record and
+[capture the scene, starting state, effective settings, and traces](reproducibility-capture.md).
+Link the evidence from the relevant experiment.
