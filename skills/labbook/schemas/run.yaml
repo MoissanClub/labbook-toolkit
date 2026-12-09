@@ -13,6 +13,38 @@ code:
       commit: ""
       dirty: false
       snapshot_ref: "" # required if commit alone does not identify what ran
+reproduction:
+  launch:
+    command: ""
+    working_directory: ""
+    runtime_ref: "" # simulator/backend versions, environment lock, overrides, seeds
+  simulation:
+    scene_ref: "" # evidence ID for the loaded scene or its generated snapshot
+    scene_build_ref: "" # recipe and hashed assets/includes when applicable
+    effective_settings_ref: "" # physics, support, actuators, controller and control timing
+    initial_state_ref: "" # base/joint/actuator/controller state at replay boundary
+  physical:
+    setup_ref: "" # actual apparatus, support, payload, contacts, sensors and calibration
+    controller_config_ref: "" # firmware, mode, joint mapping, gains/limits as observable
+    measured_initial_state_ref: ""
+    simulation_run_ref: "" # linked matching run when available
+    differences_from_simulation: []
+  signals:
+    command_trace_ref: ""
+    observed_state_ref: ""
+    timing_ref: "" # source, host monotonic, simulator/hardware clocks, rates, offsets and delays
+    stepping_ref: "" # actual physics steps/dt per command and pre/post-command observation phase
+    scheduling_ref: "" # late-frame policy, missed deadlines and skipped/coalesced samples
+    segment_endpoints_ref: "" # first/last measured positions and targets with joint order, sequence and time
+  comparison:
+    reference_ref: ""
+    criteria: []
+    replay_status: pending # pending|completed|failed|blocked
+    replay_command: ""
+    replay_schedule: "" # original simulator schedule or source-time schedule for this report
+    replay_trace_ref: "" # CSV with target, simulated, and available reference positions
+    report_ref: "" # Markdown beside the trace: reproducibility, per-joint gaps, capture lessons
+  known_gaps: [] # mark unknown, incomplete or reconstructed inputs
 agent_sessions: []
 artifacts:
   telemetry: []
