@@ -1,34 +1,57 @@
 # Labbook Toolkit
 
-Installable Codex and Claude Code skills for robotics research. Keep
-research records in a private GitHub notebook and original evidence in a
-restricted Google Drive folder. Use a separate public repository for
-reviewed results.
+## 1. High-level idea
 
-## Install
+A robotics labbook helps researchers learn more from each hour of physical robot access. Develop hypotheses, rehearse in simulation, and plan measurements before the lab. During a hardware session, record what ran and what happened with minimal interruption. Afterward, use that evidence to reconstruct the test, examine changes made by people and agents, and decide which findings to publish.
 
-Clone this repository at the revision you want to install. With Python 3,
-Git, and an authenticated GitHub CLI on your machine, run:
+The notebook is a durable research index. A project contains experiments, a session can serve several experiments, and a run captures one execution. A run connects the exact code and configuration to its observations and evidence. Review turns those observations into findings and decisions, with uncertainty and unsuccessful runs preserved.
+
+### Storage design
+
+| Location | Contents |
+| --- | --- |
+| Public toolkit repository | Shared skills, workflows, schema templates, and installer |
+| Private GitHub notebook | Project ideas, experiment plans, session summaries, run metadata, measurements, findings, and evidence manifests |
+| Restricted Google Drive folder | Original video, photos, telemetry, datasets, and large artifacts |
+| Public project presence | Reviewed results, demos, reproduction instructions, and approved code or evidence |
+
+The private notebook can point to an exact commit in a public code repository. A run's evidence manifest can record an artifact ID, SHA-256, and Drive file reference. The artifact ID identifies the evidence, the hash verifies the bytes, and the provider reference locates them. Public results can point to intentionally published copies of supporting evidence.
+
+## 2. Implemented functionality
+
+- The **labbook skill** covers development, pre-lab planning, in-lab capture, retrospective reconstruction, post-lab analysis, and publication. The toolkit includes YAML templates for experiments, sessions, and runs.
+- The **installation skill and interactive script** set up Codex or Claude Code and collect the existing private GitHub notebook, an optional public results repo, and the restricted Drive folder ID or URL. A local Drive for desktop path is optional.
+- The installer checks the GitHub repositories' visibility and saves settings outside the checkout. GitHub sign-in uses GitHub CLI and your Git authentication. Drive access uses your browser or Drive for desktop. Uploads and evidence retrieval use your existing Drive tools.
+
+### Install
+
+Clone this repository at the revision you want to install. With Python 3, Git, and an authenticated GitHub CLI on your machine, run:
 
 ```sh
 python3 skills/labbook-install/scripts/install.py
 ```
 
-The installer asks for an existing private GitHub repository, an optional
-public results repository, and the restricted Drive folder. Create the
-private repo and Drive folder in their respective services if needed.
-Sign into Drive in the browser or Drive for desktop. For GitHub CLI setup,
-run `gh auth login` if requested. Choose the same HTTPS or SSH approach
-you use for Git.
+Create the private repository and restricted Drive folder in their respective services if needed. Sign in to Drive and use `gh auth login` if GitHub CLI asks you to authenticate. Use the same HTTPS or SSH approach you use for Git.
 
-The installer copies the skills and records machine settings under
-`${XDG_CONFIG_HOME:-~/.config}/labbook/config.json`. It preserves existing
-skill directories. Review and move aside a conflicting installation before
-rerunning. Restart the agent to discover the installed skills.
+The installer copies the skills and stores local settings in `${XDG_CONFIG_HOME:-~/.config}/labbook/config.json`. If an existing installation conflicts, review it and move it aside before rerunning. Restart the agent to discover the installed skills.
 
-During a pilot, check that a fresh session can open an original video and
-its telemetry from the same run's manifest. A Drive manifest can store a
-file ID and viewing link alongside an artifact ID and SHA-256 digest.
-Provider credentials stay with the operator's sign-in tools.
+For the first pilot, verify from a fresh session that one run's manifest leads to the original video and telemetry and that both cover the event you intend to analyze.
+
+## 3. Future plan
+
+### Improve measurements project by project
+
+The goal is to increase the chance that a fresh attempt can reproduce a result, and to explain when the evidence leaves reproduction inconclusive. Each project should improve its capture protocol based on the gaps that actually blocked earlier attempts.
+
+1. **Define the claim and the measurement.** Before a run, specify what should recur, under which conditions, with what instrument or signal, and what counts as agreement.
+2. **Capture what happened.** Link the run to the protocol version, code, configuration, and evidence. Record timing, calibration, deviations, and coverage where they affect the claim.
+3. **Review a reproduction attempt.** Have a fresh reviewer independently reconstruct the setup and recompute the result from the saved evidence. Use a separately authorized new run when the claim requires showing that the behavior recurs. Record agreement, disagreement, or inconclusive evidence.
+4. **Change the capture protocol and test it.** If a gap blocks the comparison, propose the smallest measurement change that could resolve it. For example, record a shared synchronization event if camera and telemetry timelines cannot be aligned. Test the new protocol on a subsequent comparable run and record whether it resolved the gap and what it cost in lab time.
+
+Evaluate reproducibility **per claim**, revise capture **per project**, and promote practices to the **shared toolkit** when they help across projects. Preserve prior evidence and criteria so each improvement can be evaluated against the earlier attempt. Use the pilot to decide whether structured measurement specifications and reproduction reviews belong in the shared schemas.
+
+### Extend evidence storage when needed
+
+Google Drive is the initial evidence store. A future S3 integration can provide automated upload and versioned object references if volume or retention needs warrant it. A byte-for-byte migration should preserve artifact IDs and checksums while changing the storage references.
 
 Licensed under MIT.
