@@ -64,6 +64,58 @@ Drive settings are preserved. Restart the agent after either operation.
 
 For the first pilot, verify from a fresh session that one run's manifest leads to the original video and telemetry and that both cover the event you intend to analyze.
 
+### Simulation replay in MuJoCo
+
+From the toolkit checkout, use a Python environment with MuJoCo and a scene
+configured for joint position replay. The command below uses source timestamps
+to schedule targets on the simulator clock. It saves the joint comparison
+report and replay CSV beside the trace.
+
+```sh
+python3 skills/labbook/scripts/replay_joint_positions.py \
+  --model /path/to/g1-position-scene.xml \
+  --trace /path/to/trajectories.json --segment left-forward \
+  --review
+```
+
+The input can also be a named-joint command CSV with a `time_s` column.
+Pass `--reference observed.csv` for an aligned measured trace. Add
+`--viewer` for playback on screen. On macOS use `mjpython` in place of
+`python3` with the viewer. For historical reproduction, preserve the
+original simulator backend and stepping schedule. [Simulation replay workflow](skills/labbook/workflows/joint-replay.md)
+
+### Physical replay on a Unitree G1-29
+
+Prepare one arm trajectory offline using the matching URDF. This example
+uses the combined trace CSV that includes commands and published observations.
+
+```sh
+python3 skills/labbook/scripts/replay_unitree_g1.py prepare \
+  --trace /path/to/left-forward.csv --label left-forward \
+  --urdf /path/to/g1_29.urdf --output left-forward-plan.json
+```
+
+On the robot host, use the reviewed Arm SDK checkout, an approved hardware
+contract tied to the exact plan and URDF, and a reviewed Damping command.
+Rehearse the operator controls and audible English prompts with actuation
+disabled before authorizing hardware motion.
+
+```sh
+python3 skills/labbook/scripts/replay_unitree_g1.py execute \
+  --plan left-forward-plan.json --label left-forward \
+  --urdf /path/to/g1_29.urdf --contract /path/to/reviewed-hardware-contract.json \
+  --sdk-checkout /path/to/lerobot \
+  --damping-command /path/to/reviewed-enter-damping \
+  --output left-forward-hardware.jsonl --enable-motion
+```
+
+Hardware replay defaults to one-fifth speed. `--stretch 1` selects recorded
+speed within the reviewed limits. The tool announces each phase in English.
+Press **Enter** at each hold to proceed, **P** to pause or resume, **S** or
+**Ctrl-C** to request Damping, or **C** to end early and request stock
+control. The output JSONL records requested and measured arm positions for
+post-replay comparison. [Physical replay workflow](skills/labbook/workflows/unitree-g1-replay.md)
+
 ## 3. Future plan
 
 ### Improve measurements project by project
