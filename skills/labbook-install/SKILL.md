@@ -1,6 +1,6 @@
 ---
 name: labbook-install
-description: Install or reconfigure the labbook skills for Codex or Claude Code and connect the local installation to a private GitHub notebook, a public results repository, and a restricted Google Drive evidence folder.
+description: Install, upgrade, roll back, or reconfigure the labbook skills for Codex or Claude Code and connect the local installation to a private GitHub notebook, a public results repository, and a restricted Google Drive evidence folder.
 ---
 
 # Install the labbook
@@ -22,3 +22,17 @@ that an existing manifest resolves to a Drive file. For a new notebook,
 perform that check after capturing the first run. The installer checks
 GitHub visibility and records Drive settings. The operator verifies that
 the Drive folder is restricted and accessible to the intended account.
+
+## Upgrade and rollback
+
+Use `python3 scripts/install.py check` to show the installed and available
+revisions. Run `python3 scripts/install.py upgrade` between lab sessions.
+For a legacy installation, run the toolkit checkout's installer script.
+The command shows existing skills and local edits before prompting the
+operator, and backs up replaced files. It preserves notebook and evidence
+settings. Use `--agent codex` or `--agent claude` to target one agent.
+
+Run `python3 scripts/install.py rollback` to restore the previous snapshot.
+If restoring a legacy skill removes the installer, use the script in a
+toolkit checkout for subsequent maintenance. Restart the agent after
+changing its skills.
