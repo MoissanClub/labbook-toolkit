@@ -33,7 +33,34 @@ python3 skills/labbook-install/scripts/install.py
 
 Create the private repository and restricted Drive folder in their respective services if needed. Sign in to Drive and use `gh auth login` if GitHub CLI asks you to authenticate. Use the same HTTPS or SSH approach you use for Git.
 
-The installer copies the skills and stores local settings in `${XDG_CONFIG_HOME:-~/.config}/labbook/config.json`. If an existing installation conflicts, review it and move it aside before rerunning. Restart the agent to discover the installed skills.
+The installer copies the skills and stores local settings in `${XDG_CONFIG_HOME:-~/.config}/labbook/config.json`. For an existing legacy installation, use the upgrade command below before running initial setup. Restart the agent to discover the installed skills.
+
+### Check, upgrade, or roll back
+
+Run maintenance between lab sessions from a toolkit checkout or from the
+installed `labbook-install` skill. On a Mac with the default Codex skill
+location:
+
+```sh
+python3 ~/.codex/skills/labbook-install/scripts/install.py check
+python3 ~/.codex/skills/labbook-install/scripts/install.py upgrade
+python3 ~/.codex/skills/labbook-install/scripts/install.py rollback
+```
+
+For a legacy installation, run the same commands with
+`python3 skills/labbook-install/scripts/install.py` from a toolkit checkout.
+Upgrade discovers existing Codex and Claude Code installations, shows the
+available revision and any detected local edits, and asks before replacing
+the skills. Use `--agent codex` or `--agent claude` to select one. Upgrade
+installs both skills from the same commit. The default is the latest stable
+`vMAJOR.MINOR.PATCH` tag, or `main` if no stable tag exists. Use `--ref`
+with a tag, branch, or full commit SHA to choose a specific revision.
+
+Previous skills are saved in `labbook-backups` under each agent's config
+directory. Rollback restores the most recent snapshot for each selected
+agent and saves the replaced files. Keep a toolkit checkout available if
+rolling back to a legacy setup that predates the installer. Notebook and
+Drive settings are preserved. Restart the agent after either operation.
 
 For the first pilot, verify from a fresh session that one run's manifest leads to the original video and telemetry and that both cover the event you intend to analyze.
 
