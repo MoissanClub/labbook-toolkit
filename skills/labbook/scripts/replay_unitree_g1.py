@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Prepare a timestamped arm trace for the reviewed Unitree G1-29 executor."""
+"""Prepare an observed simulation arm path for the reviewed G1-29 executor."""
 
 import argparse
+from contextlib import nullcontext
 import csv
 import hashlib
 import json
@@ -12,19 +13,26 @@ import runpy
 import sys
 import xml.etree.ElementTree as ET
 
-from replay_joint_positions import load_trace, model_name
-from g1_replay_session import EmergencyStop, EnglishAnnouncements, keyboard, run, speech_program
+from replay_joint_positions import model_name
+from g1_replay_session import (
+    HANDOFF, HOME_TIMEOUT, HOME_TOLERANCE, REGULAR_STANDING, EmergencyStop, EnglishAnnouncements,
+    HandoffTransport, keyboard, run, speech_program, validate_home, wait_regular,
+)
 
 ARM_KEYS = tuple(
     f"k{side}{joint}.q"
     for side in ("Left", "Right")
     for joint in ("ShoulderPitch", "ShoulderRoll", "ShoulderYaw", "Elbow", "WristRoll", "WristPitch", "WristYaw")
 )
-SDK_REVISION = "39e02d7d2f2bc06353683a612ccca5b82733ea40"
+SDK_REVISION = "87e29c262105ed724c41a98b9c619346d3f985e5"
 SDK_FILES = (
     "src/lerobot/robots/unitree_g1/g1_arm_sdk.py",
     "examples/unitree_g1/validate_arm_sdk.py",
 )
+PLAN_VERSION = 2
+POSITION_STREAM = "published_observed"
+SOURCE_CLOCK = "source_time_s"
+OBSERVATION_ORDER = "before_corresponding_command"
 
 
 def digest(data):
@@ -43,36 +51,32 @@ def checked_values(mapping):
     return values
 
 
-def trace_data(path, label, reference):
-    if path.suffix.lower() != ".csv" or (reference is not None and reference.suffix.lower() != ".csv"):
-        raise ValueError("Prepare expects a command CSV and, when needed, an observed-position CSV.")
+def trace_data(path):
+    if path.suffix.lower() != ".csv":
+        raise ValueError("Prepare expects a combined simulation trace CSV.")
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream)
         fieldnames = reader.fieldnames or []
-        if all(f"command:{k}" in fieldnames for k in ARM_KEYS):
-            if reference is not None:
-                raise ValueError("The combined CSV already supplies a published observation.")
-            if len(fieldnames) != len(set(fieldnames)):
-                raise ValueError("CSV column names must be unique.")
-            rows = list(reader)
-            if not rows:
-                raise ValueError("Empty combined CSV.")
-            frames = [
-                (float(row["source_time_s"]), checked_values({k: row[f"command:{k}"] for k in ARM_KEYS}))
-                for row in rows
-            ]
-            start = checked_values({k: rows[0][f"published_observed:{k}"] for k in ARM_KEYS})
-            return frames, start
-    if reference is None:
-        raise ValueError("A command CSV needs --reference with an observed starting sample.")
-    columns, rows = load_trace(path, label if "segment" in fieldnames else None)
-    with reference.open(newline="") as stream:
-        reference_fields = csv.DictReader(stream).fieldnames or []
-    ref_columns, ref_rows = load_trace(reference, label if "segment" in reference_fields else None)
-    if not math.isclose(rows[0][0], ref_rows[0][0], rel_tol=0, abs_tol=1e-9):
-        raise ValueError("Command and observed traces start at different timestamps.")
-    frames = [(stamp, checked_values(dict(zip(columns, values)))) for stamp, values in rows]
-    return frames, checked_values(dict(zip(ref_columns, ref_rows[0][1])))
+        required = {SOURCE_CLOCK, *(f"{POSITION_STREAM}:{key}" for key in ARM_KEYS)}
+        missing = sorted(required.difference(fieldnames))
+        if missing:
+            raise ValueError(
+                "Combined trace must contain source_time_s and all published_observed arm joints; "
+                f"missing: {', '.join(missing)}"
+            )
+        if len(fieldnames) != len(set(fieldnames)):
+            raise ValueError("CSV column names must be unique.")
+        rows = list(reader)
+    if not rows:
+        raise ValueError("Empty combined CSV.")
+    frames = [
+        (
+            float(row[SOURCE_CLOCK]),
+            checked_values({key: row[f"{POSITION_STREAM}:{key}"] for key in ARM_KEYS}),
+        )
+        for row in rows
+    ]
+    return frames, frames[0][1]
 
 
 def joint_limits(urdf):
@@ -91,13 +95,50 @@ def joint_limits(urdf):
     return limits
 
 
+def project_to_joint_limits(frames, limits):
+    clipped_values = 0
+    clipped_samples = 0
+    clipped_joints = set()
+    maximum_correction = 0.0
+    projected = []
+    for timestamp, values in frames:
+        result = []
+        sample_clipped = False
+        for key, value, (low, high) in zip(ARM_KEYS, values, limits):
+            bounded = min(max(value, low), high)
+            correction = abs(bounded - value)
+            if correction:
+                clipped_values += 1
+                sample_clipped = True
+                clipped_joints.add(key)
+                maximum_correction = max(maximum_correction, correction)
+            result.append(bounded)
+        clipped_samples += sample_clipped
+        projected.append((timestamp, result))
+    return projected, {
+        "applied": bool(clipped_values),
+        "clipped_value_count": clipped_values,
+        "clipped_sample_count": clipped_samples,
+        "maximum_abs_correction_rad": maximum_correction,
+        "joints": sorted(clipped_joints),
+    }
+
+
 def check_plan(plan, label, urdf):
     if (
-        plan["version"] != 1 or plan["kind"] != "trajectories"
+        plan["version"] != PLAN_VERSION or plan["kind"] != "trajectories"
         or plan["profile"]["embodiment"] != "g1_29"
         or plan["profile"]["urdf_sha256"] != digest(urdf.read_bytes())
     ):
         raise ValueError("Replay plan version, embodiment, or URDF digest does not match.")
+    provenance = plan.get("provenance", {})
+    if (
+        provenance.get("position_stream") != POSITION_STREAM
+        or provenance.get("source_clock") != SOURCE_CLOCK
+        or provenance.get("observation_order") != OBSERVATION_ORDER
+        or not isinstance(provenance.get("joint_limit_projection"), dict)
+    ):
+        raise ValueError("Replay plan must use published_observed positions on the source_time_s clock.")
     rows = plan["segments"][label]
     if len(rows) < 2:
         raise ValueError("A trajectory needs at least two samples.")
@@ -118,7 +159,8 @@ def check_plan(plan, label, urdf):
 
 
 def prepare(args):
-    frames, initial = trace_data(args.trace, args.label, args.reference)
+    frames, initial = trace_data(args.trace)
+    frames, projection = project_to_joint_limits(frames, joint_limits(args.urdf))
     first_time = frames[0][0]
     rows = [
         {"time_s": timestamp - first_time, "action": dict(zip(ARM_KEYS, values))}
@@ -126,14 +168,17 @@ def prepare(args):
     ]
     rows[0]["measured"] = initial
     plan = {
-        "version": 1,
+        "version": PLAN_VERSION,
         "kind": "trajectories",
         "profile": {"embodiment": "g1_29", "urdf_sha256": digest(args.urdf.read_bytes())},
         "segments": {args.label: rows},
         "provenance": {
             "trace_sha256": digest(args.trace.read_bytes()),
-            "reference_sha256": digest(args.reference.read_bytes()) if args.reference else None,
             "source_start_time_s": first_time,
+            "position_stream": POSITION_STREAM,
+            "source_clock": SOURCE_CLOCK,
+            "observation_order": OBSERVATION_ORDER,
+            "joint_limit_projection": projection,
         },
     }
     check_plan(plan, args.label, args.urdf)
@@ -181,16 +226,8 @@ def damping_action(contract, path):
 
 def execute(args):
     raw = args.plan.read_bytes()
-    times, initial, positions = check_plan(json.loads(raw), args.label, args.urdf)
-    contract_raw = args.contract.read_bytes()
-    contract = json.loads(contract_raw)
-    if contract.get("reviewed") is not True or contract.get("replay_plan_sha256") != digest(raw):
-        raise ValueError("The reviewed hardware contract must identify this exact plan by SHA-256.")
-    if contract.get("urdf_sha256") != digest(args.urdf.read_bytes()):
-        raise ValueError("The reviewed contract must identify this exact URDF by SHA-256.")
-    if args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir():
-        raise ValueError("Choose a new output filename inside an existing directory.")
-    damp = damping_action(contract, args.damping_command.resolve(strict=True))
+    plan = json.loads(raw)
+    times, initial, positions = check_plan(plan, args.label, args.urdf)
     sdk = verify_checkout(args.sdk_checkout, SDK_REVISION, SDK_FILES)
     sys.path.insert(0, str(sdk / "src"))
     import numpy as np
@@ -201,56 +238,139 @@ def execute(args):
     if tuple(g1_arm_sdk.ARM_KEYS) != ARM_KEYS:
         raise ValueError("The reviewed Arm SDK joint order does not match this tool.")
     validation = runpy.run_path(str(sdk / SDK_FILES[1]))
-    cfg = validation["validate_contract"](contract, args.urdf, True)
+    scope = {"stage": args.stage, "label": args.label, "stretch": args.stretch, "sdk_revision": SDK_REVISION,
+             "normal_handoff": HANDOFF}
+    if args.mode == "template":
+        draft = validation["contract_template"](args.urdf)
+        draft["arm_sdk"].update(release_timeout_s=HOME_TIMEOUT, release_tolerance=HOME_TOLERANCE, release_blend_s=2.0)
+        draft.update(replay_scope=scope, replay_plan_sha256=digest(raw),
+                     emergency_damping={"reviewed": False, "sha256": ""})
+        with args.output.open("x") as stream:
+            json.dump(draft, stream, indent=2)
+        print(f"Wrote unreviewed {args.stage} contract template to {args.output}")
+        return
+    contract_raw = args.contract.read_bytes()
+    contract = json.loads(contract_raw)
+    simulated = args.mode == "rehearse"
+    if not simulated and contract.get("reviewed") is not True:
+        raise ValueError("Hardware contract is still a draft; operator review is pending.")
+    if contract.get("replay_plan_sha256") != digest(raw):
+        raise ValueError("The reviewed hardware contract must identify this exact plan by SHA-256.")
+    if contract.get("urdf_sha256") != digest(args.urdf.read_bytes()):
+        raise ValueError("The reviewed contract must identify this exact URDF by SHA-256.")
+    if contract.get("replay_scope") != scope:
+        raise ValueError("Contract must match the stage, segment, stretch, SDK revision and zero-home handoff.")
+    if args.mode != "check" and (args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir()):
+        raise ValueError("Choose a new output filename inside an existing directory.")
+    damp = (lambda: print("Simulation Damping event")) if simulated else damping_action(
+        contract, args.damping_command.resolve(strict=True))
+    cfg = validation["validate_contract"](contract, args.urdf, not simulated, phase="hold" if args.stage == "hold" else None)
+    if (cfg.release_timeout_s, cfg.release_tolerance, cfg.release_blend_s) != (HOME_TIMEOUT, HOME_TOLERANCE, 2.0):
+        raise ValueError("Contract release settings differ from the Unitree zero-home handoff.")
+    if simulated and cfg.expected_mode_machine is None:
+        cfg.expected_mode_machine = 0
+    if args.stage != "replay":
+        times, positions = times[:1], positions[:1]
     times = np.asarray(times) * args.stretch
     points = np.asarray(positions)
     initial = np.asarray(initial)
-    if not np.isfinite(times).all() or np.any(points < cfg.lower) or np.any(points > cfg.upper):
+    if not np.isfinite(times).all() or (args.stage != "hold" and (np.any(points < cfg.lower) or np.any(points > cfg.upper))):
         raise ValueError("Replay exceeds reviewed timing or joint limits.")
-    dt = np.diff(times)
-    velocity = np.diff(points, axis=0) / dt[:, None]
-    padded = np.vstack((np.zeros(len(ARM_KEYS)), velocity, np.zeros(len(ARM_KEYS))))
-    intervals = np.r_[dt[0], (dt[:-1] + dt[1:]) / 2, dt[-1]]
-    if np.max(np.abs(velocity)) > cfg.max_velocity:
-        raise ValueError("Replay timing exceeds reviewed velocity.")
-    if np.any(np.abs(np.diff(padded, axis=0)) > cfg.max_acceleration * intervals[:, None]):
-        raise ValueError("Replay timing exceeds reviewed acceleration.")
+    if args.stage != "hold":
+        validate_home(cfg, initial, points)
+    if args.stage == "replay":
+        dt = np.diff(times)
+        velocity = np.diff(points, axis=0) / dt[:, None]
+        padded = np.vstack((np.zeros(len(ARM_KEYS)), velocity, np.zeros(len(ARM_KEYS))))
+        intervals = np.r_[dt[0], (dt[:-1] + dt[1:]) / 2, dt[-1]]
+        if np.max(np.abs(velocity)) > cfg.max_velocity:
+            raise ValueError("Replay timing exceeds reviewed velocity.")
+        if np.any(np.abs(np.diff(padded, axis=0)) > cfg.max_acceleration * intervals[:, None]):
+            raise ValueError("Replay timing exceeds reviewed acceleration.")
     voice = speech_program()
     if not voice:
         raise ValueError("Hardware replay requires an English speech backend (say, espeak-ng, espeak, or spd-say).")
+    if args.mode == "check":
+        print(f"Offline contract and plan checks passed for {args.stage}. Live readiness pending.")
+        return
     announce = EnglishAnnouncements(voice)
     with keyboard() as poll, args.output.open("x", buffering=1) as log:
         log.write(json.dumps({
             "event": "header", "plan_sha256": digest(raw), "contract_sha256": digest(contract_raw),
             "label": args.label, "stretch": args.stretch, "joint_order": ARM_KEYS,
-            "damping_command_sha256": contract["emergency_damping"]["sha256"],
+            "replay_scope": scope,
+            "position_stream": plan["provenance"]["position_stream"],
+            "source_clock": plan["provenance"]["source_clock"],
+            "observation_order": plan["provenance"]["observation_order"],
+            "backend": "simulation" if simulated else "hardware",
+            "damping_command_sha256": None if simulated else contract["emergency_damping"]["sha256"],
         }) + "\n")
-        robot = g1_arm_sdk.G1ArmSDK(cfg)
-        run(robot, cfg, ARM_KEYS, times, points, initial, poll, log, damp, announce, args.stretch)
+        transport = validation["SimulationTransport"](args.urdf) if simulated else g1_arm_sdk.ArmSDKTransport()
+        robot = g1_arm_sdk.G1ArmSDK(cfg, transport=HandoffTransport(transport, g1_arm_sdk.WEIGHT_SLOT))
+        if simulated:
+            mode_reader = nullcontext(lambda: REGULAR_STANDING)
+        else:
+            from g1_replay_mode import sport_mode_reader
+
+            mode_reader = sport_mode_reader(cfg)
+        with mode_reader as read_mode:
+            run(robot, cfg, ARM_KEYS, times, points, initial, poll, log, damp, announce,
+                args.stretch, args.stage, read_mode=read_mode)
+
+
+def check_mode(args):
+    """Exercise the acquisition mode gate using just the sport-state subscriber."""
+    from g1_replay_mode import sport_mode_reader
+
+    voice = speech_program()
+    announce = EnglishAnnouncements(voice) if voice else print
+    with keyboard() as poll, sport_mode_reader(args) as read_mode:
+        def controls(_phase):
+            if poll() in {"complete", "stop"}:
+                raise KeyboardInterrupt
+
+        def report(_event, *, observed, required):
+            print(f"Locomotion FSM/submode {observed}, required {required}", flush=True)
+
+        try:
+            wait_regular(read_mode, controls, report, announce)
+        except KeyboardInterrupt:
+            raise SystemExit("Read-only mode check cancelled.")
+    print("PASS: fresh stationary Regular mode (501/0). Read-only check complete.", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
-    for name in ("prepare", "execute"):
+    probe = modes.add_parser("check-mode", help="Validate live Regular-mode telemetry without acquiring the arms")
+    probe.add_argument("--network-interface", required=True)
+    probe.add_argument("--domain-id", type=int, default=0)
+    for name in ("prepare", "template", "check", "rehearse", "execute"):
         mode = modes.add_parser(name)
         mode.add_argument("--label", required=True, help="Exact segment label")
         mode.add_argument("--urdf", type=Path, required=True)
-        mode.add_argument("--output", type=Path, required=True, help="A new output file")
+        if name != "check":
+            mode.add_argument("--output", type=Path, required=True, help="A new output file")
+        if name != "prepare":
+            mode.add_argument("--plan", type=Path, required=True)
+            mode.add_argument("--sdk-checkout", type=Path, required=True)
+            mode.add_argument("--stage", choices=("hold", "static", "replay"), required=True)
+            mode.add_argument("--stretch", type=float, default=5.0, help="Duration multiplier (default 5; fastest 1)")
+        if name in ("check", "rehearse", "execute"):
+            mode.add_argument("--contract", type=Path, required=True)
+        if name in ("check", "execute"):
+            mode.add_argument("--damping-command", type=Path, required=True)
     modes.choices["prepare"].add_argument("--trace", type=Path, required=True)
-    modes.choices["prepare"].add_argument("--reference", type=Path)
     command = modes.choices["execute"]
-    command.add_argument("--plan", type=Path, required=True)
-    command.add_argument("--contract", type=Path, required=True)
-    command.add_argument("--sdk-checkout", type=Path, required=True)
-    command.add_argument("--stretch", type=float, default=5.0, help="Duration multiplier (default 5; fastest 1)")
-    command.add_argument("--damping-command", type=Path, required=True, help="Reviewed robot-host executable that requests Damping mode")
     command.add_argument("--enable-motion", action="store_true", required=True)
     args = parser.parse_args()
-    if args.mode == "execute" and (not math.isfinite(args.stretch) or args.stretch < 1):
+    if args.mode not in ("prepare", "check-mode") and (not math.isfinite(args.stretch) or args.stretch < 1):
         parser.error("--stretch must be finite and at least 1.")
     try:
-        (prepare if args.mode == "prepare" else execute)(args)
+        if args.mode == "check-mode":
+            check_mode(args)
+        else:
+            (prepare if args.mode == "prepare" else execute)(args)
     except (ValueError, OSError, KeyError, TypeError, RuntimeError, EmergencyStop, ET.ParseError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"G1 replay stopped: {error}\n")
 

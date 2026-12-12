@@ -71,7 +71,136 @@ def speech_program():
     return None
 
 
-def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, announce, stretch):
+HOME_TOLERANCE = 0.05
+HOME_TIMEOUT = 5.0
+WEIGHT_INTERVAL = 0.02
+WEIGHT_STEPS = 100
+REGULAR_STANDING = (501, 0)
+HANDOFF = {
+    "required_motion_mode": "Regular",
+    "home_target_rad": [0.0] * 14, "home_tolerance_rad": HOME_TOLERANCE,
+    "home_timeout_s": HOME_TIMEOUT, "weight_intervals": WEIGHT_STEPS,
+    "weight_interval_s": WEIGHT_INTERVAL, "on_active_failure": "request_damping",
+}
+
+
+class HandoffTransport:
+    """Set the arm weight before the pinned transport computes the packet CRC."""
+
+    def __init__(self, transport, weight_slot):
+        self.transport = transport
+        self.weight_slot = weight_slot
+        # Requested/last active weight are accessed under the SDK publisher lock.
+        self.fade_started = None
+        self.weight_writes = []
+        self.last_active_weight = None
+
+    def connect(self, config, callback):
+        self.transport.connect(config, callback)
+
+    def enable_writer(self):
+        self.transport.enable_writer()
+
+    def wait_ready(self, disabled_command):
+        self.transport.wait_ready(disabled_command)
+
+    def write(self, command):
+        slot = command.motor_cmd[self.weight_slot]
+        active_packet = slot.q == 1.0
+        fade_step = None
+        if active_packet and self.fade_started is not None:
+            # Tie the weight to the monotonic clock without skipping levels if a
+            # write runs late. Only the SDK publisher advances this sequence.
+            due = int((time.monotonic() - self.fade_started) / WEIGHT_INTERVAL)
+            fade_step = min(len(self.weight_writes), due, WEIGHT_STEPS)
+            slot.q = (WEIGHT_STEPS - fade_step) / WEIGHT_STEPS
+        self.transport.write(command)
+        if active_packet:
+            self.last_active_weight = slot.q
+            if fade_step == len(self.weight_writes):
+                self.weight_writes.append((time.monotonic() - self.fade_started, slot.q))
+
+    def close(self):
+        self.transport.close()
+
+
+def validate_home(cfg, initial, return_from):
+    import numpy as np
+
+    if np.any(np.asarray(cfg.lower) > 0) or np.any(np.asarray(cfg.upper) < 0):
+        raise ValueError("Zero home is outside the reviewed joint bounds.")
+    if np.max(np.abs(initial)) > cfg.max_displacement:
+        raise ValueError("Zero home exceeds reviewed displacement from the acquisition pose.")
+    if np.max(np.abs(return_from)) >= HOME_TOLERANCE + HOME_TIMEOUT * cfg.max_velocity:
+        raise ValueError("Reviewed speed cannot reach the home tolerance within five seconds.")
+
+
+def controlled_release(robot, cfg, keys, send, poll, record, announce):
+    import numpy as np
+
+    zero = np.zeros(len(keys))
+
+    def update(phase):
+        if poll() == "stop":
+            raise EmergencyStop("Operator stopped the stock-controller handback.")
+        return send(phase, zero)[0]
+
+    announce("Returning both arms to zero. S requests Damping.")
+    started = time.monotonic()
+    while True:
+        measured = update("return_home")
+        now = time.monotonic()
+        if now - started >= HOME_TIMEOUT:
+            raise RuntimeError("Both arms did not reach zero within five seconds.")
+        if np.all(np.abs(measured) < HOME_TOLERANCE):
+            break
+        time.sleep(cfg.period_s)
+
+    record("home_reached", measured=measured.tolist(), duration_s=now - started)
+    announce("Arms at home. Handing arm control back to stock over about two seconds.")
+    with robot.lock:
+        robot.transport.fade_started = time.monotonic()
+    last_count = 0
+    last_progress = time.monotonic()
+    while True:
+        update("handoff")
+        with robot.lock:
+            writes = robot.transport.weight_writes[last_count:]
+        for written_at, weight in writes:
+            record("handoff_weight_written", weight=weight, fade_elapsed_s=written_at)
+        last_count += len(writes)
+        if last_count == WEIGHT_STEPS + 1:
+            break
+        now = time.monotonic()
+        if writes:
+            last_progress = now
+        elif now - last_progress > WEIGHT_INTERVAL + cfg.command_timeout_s:
+            raise RuntimeError("Arm publisher stalled during handoff.")
+        time.sleep(cfg.period_s)
+    record("normal_release_complete", final_weight=0.0)
+
+
+def wait_regular(read_mode, controls, record, announce):
+    previous = object()
+    while True:
+        mode = read_mode()
+        if mode != previous:
+            record("locomotion_mode_check", observed=mode, required=REGULAR_STANDING)
+            if mode == REGULAR_STANDING:
+                return
+            if mode is None:
+                announce("Waiting for fresh locomotion feedback. C cancels replay.")
+            elif mode[0] == REGULAR_STANDING[0]:
+                announce(f"Regular mode, submode {mode[1]}. Bring the robot to stationary standing. Waiting for submode zero.")
+            else:
+                announce(f"Locomotion FSM {mode[0]}, submode {mode[1]}. Use the controller to put the robot in Regular mode and stand still. Waiting for 501, zero.")
+            previous = mode
+        controls("waiting for Regular mode")
+        time.sleep(0.05)
+
+
+def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, announce, stretch, stage="replay",
+        *, read_mode):
     import numpy as np
 
     dq_keys = tuple(key.removesuffix(".q") + ".dq" for key in keys)
@@ -91,12 +220,20 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
         hold_target = target.copy()
         command_started = time.monotonic() - begin
         robot.send(dict(zip(keys, target.tolist(), strict=True)))
-        q, dq = observe()
-        observed_at = time.monotonic() - begin
+        with robot.lock:
+            state = robot.observation()
+            observed_at = time.monotonic() - begin
+            tick = robot.tick
+            weight = robot.transport.last_active_weight
+            applied = robot.previous.tolist()
+        q = np.array([state[k] for k in keys])
+        dq = np.array([state[k] for k in dq_keys])
         record(
             "sample", phase=phase, trace_time_s=trace_time,
             host_command_started_s=command_started, host_observation_read_s=observed_at,
             target=target.tolist(), measured=q.tolist(), measured_velocity=dq.tolist(),
+            robot_tick=tick, last_sdk_command=applied, sdk_weight=weight,
+            measured_torque=[state[k.removesuffix(".q") + ".tau"] for k in keys],
         )
         return q, dq
 
@@ -174,6 +311,11 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
         if np.max(abs(positions - initial)) > cfg.max_displacement:
             raise ValueError("Trajectory exceeds reviewed displacement from the measured starting pose.")
 
+    def validate_acquisition(initial):
+        validate_home(cfg, initial, initial if stage == "hold" else positions)
+        if stage != "hold":
+            validate_start(initial)
+
     stopped = None
     activated = False
     early_complete = False
@@ -188,38 +330,58 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
     try:
         announce("Controls: P to pause or resume. S or Control C for Damping. C to complete and return to stock control.")
         controls("readiness check")
+        wait_regular(read_mode, controls, record, announce)
         robot.connect()
-        initial, _ = observe()
-        validate_start(initial)
-        controls("readiness check")
-        phase("pre_replay", "Pre-replay. Moving the arms to the first recorded joint positions.")
+        while True:
+            wait_regular(read_mode, controls, record, announce)
+            validate_acquisition(observe()[0])
+            announce("Regular mode confirmed. Check the clear return path to zero. Press Enter to acquire arm control at the current measured pose.")
+            while read_mode() == REGULAR_STANDING:
+                if controls("readiness check") == "continue":
+                    break
+                time.sleep(0.05)
+            else:
+                continue
+            validate_acquisition(observe()[0])
+            if read_mode() == REGULAR_STANDING:
+                record("locomotion_mode_at_acquisition", observed=REGULAR_STANDING)
+                break
         robot.activate()
         activated = True
         initial = robot.initial.copy()
         hold_target = initial.copy()
-        validate_start(initial)
-        ramp("pre_replay", initial, positions[0])
-        checkpoint("ready_to_replay", positions[0],
-                   "Pre-replay complete. Holding the first position. Press Enter to start replay.")
+        record("acquired", measured=initial.tolist())
+        validate_acquisition(initial)
+        try:
+            if stage == "hold":
+                phase("authority_hold", "Holding the measured acquisition pose for three seconds.")
+                started = replay_clock()
+                while replay_clock() - started < 3.0:
+                    controls("authority_hold")
+                    send("authority_hold", initial)
+                    time.sleep(cfg.period_s)
+            else:
+                phase("pre_replay", "Moving to the first recorded pose.")
+                ramp("pre_replay", initial, positions[0])
+                if stage == "replay":
+                    checkpoint("ready_to_replay", positions[0], "Holding the first pose. Press Enter to replay.")
+                    phase("replay", "Starting the recorded trajectory.")
+                    started = replay_clock()
+                    while True:
+                        controls("replay")
+                        elapsed = min(replay_clock() - started, times[-1])
+                        target = np.array([np.interp(elapsed, times, values) for values in positions.T])
+                        send("replay", target, elapsed / stretch)
+                        if elapsed >= times[-1]:
+                            break
+                        time.sleep(cfg.period_s)
+                    settle("replay_settle", positions[-1])
+                checkpoint("ready_to_return", positions[-1], "Holding position. Press Enter to start the return.")
+        except CompleteReplay:
+            early_complete = True
+            record("operator_complete")
 
-        phase("replay", "Replay. Starting the recorded arm trajectory.")
-        started = replay_clock()
-        while True:
-            controls("replay")
-            elapsed = min(replay_clock() - started, times[-1])
-            target = np.array([np.interp(elapsed, times, values) for values in positions.T])
-            send("replay", target, elapsed / stretch)
-            if elapsed >= times[-1]:
-                break
-            time.sleep(cfg.period_s)
-        settle("replay_settle", positions[-1])
-        checkpoint("ready_to_return", positions[-1],
-                   "Replay complete. Holding the final position. Press Enter to start the return.")
-
-        phase("post_replay", "Post-replay. Returning the arms to their starting joint positions.")
-        current, _ = observe()
-        ramp("post_replay", current, initial)
-        controls("post_replay")
+        controlled_release(robot, cfg, keys, send, poll, record, announce)
     except CompleteReplay:
         early_complete = True
         record("operator_complete")
@@ -231,19 +393,19 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
         fault = error
         if activated:
             announce("Replay fault. Stopping arm replay and requesting Damping mode.")
-        record("fault", detail=str(error))
+        record("fault", detail=str(error), sdk_context=robot.fault_context)
     finally:
         try:
             try:
                 if stopped is None and fault is None:
-                    announce("Completing replay. Releasing the arms to the stock controller.")
+                    announce("Closing the replay session.")
             finally:
                 robot.close()
         except (Exception, KeyboardInterrupt) as error:
             close_error = str(error) or "Interrupted while releasing arm control."
             record("release_error", detail=close_error)
         try:
-            if stopped is not None or (activated and (fault is not None or close_error is not None)):
+            if stopped is not None or ((activated or robot.writer) and (fault is not None or close_error is not None)):
                 try:
                     damp()
                 except Exception as error:

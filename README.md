@@ -102,7 +102,7 @@ disabled before authorizing hardware motion.
 
 ```sh
 python3 skills/labbook/scripts/replay_unitree_g1.py execute \
-  --plan left-forward-plan.json --label left-forward \
+  --stage replay --plan left-forward-plan.json --label left-forward \
   --urdf /path/to/g1_29.urdf --contract /path/to/reviewed-hardware-contract.json \
   --sdk-checkout /path/to/lerobot \
   --damping-command /path/to/reviewed-enter-damping \
