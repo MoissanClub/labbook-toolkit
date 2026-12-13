@@ -161,3 +161,9 @@ or Damping readback as its own observation.
 For a timed segment the movement duration can leave time for settling within an operator-selected arrival goal. Use the acquisition-to-checkpoint or transition-to-home measurements to evaluate arrival. The SDK timing revision accepts an explicitly bounded elapsed integration step and skips missed publisher slots. Run logs include successful write counts, timestamps, measured joints and IMU tilt. Physical tracking and balance guards can extend or stop a ramp.
 
 A replay setup can specify `trace_tracking_margin_rad` in addition to the total excursion from frame one. During playback, each joint is limited to its own recorded range plus that margin, clipped to both the URDF range and the overall excursion. Approach and first-pose settling use the same margin. Record the plan hash, playback stretch, numeric bounds and clock when moving from a static test to a dynamic segment.
+
+### Full-body telemetry
+
+Every sampled phase writes the 29 body motor positions (`body_measured_rad`), velocities (`body_measured_velocity_rad_s`) and estimated torques (`body_estimated_torque_nm`) in the SDK motor-slot order named by `body_joint_order` in the header. The arrays, pelvis IMU quaternion (w, x, y, z), robot tick and monotonic feedback receipt time refer to the same low-state snapshot. Samples are taken at the replay logger's cadence. Existing arm targets and arm measurement arrays use the separate 14-element `joint_order`. Command authority remains confined to the arms. SDK guard faults with diagnostic context also include the joint vectors and orientation at the triggering tick.
+
+Use the URDF digest in the log header when replaying measured joint positions. A full-body pose replay can show leg and waist movement and pelvis orientation. Global root translation, ground contacts and finger positions are outside this measurement set. Historical arm-only replay logs retain their original coverage.

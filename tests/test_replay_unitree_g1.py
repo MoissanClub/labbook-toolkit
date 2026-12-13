@@ -350,7 +350,9 @@ def test_replay_transitions_use_live_start_and_standing_home(monkeypatch):
     state.update(zip(keys, start))
     robot = SimpleNamespace(connect=lambda: None, observation=lambda: state,
                             activate=lambda: None, initial=start, close=lambda: None,
-                            lock=RLock(), state=SimpleNamespace(imu_state=SimpleNamespace(rpy=[.01, -.02, 0.])),
+                            lock=RLock(), state_at=now,
+                            state=SimpleNamespace(imu_state=SimpleNamespace(rpy=[.01, -.02, 0.], quaternion=[1., 0., 0., 0.]),
+                                                  motor_state=[SimpleNamespace(q=i, dq=-i, tau_est=i/2) for i in range(35)]),
                             config=SimpleNamespace(**vars(cfg)), transport=SimpleNamespace(last_active_weight=1.0),
                             tick=0, previous=start, writer=False, fault_context=None)
     def send(command):
@@ -416,6 +418,11 @@ def test_replay_transitions_use_live_start_and_standing_home(monkeypatch):
         assert len(completed_ramps) == (1 if early else 2)
         for event in completed_ramps:
             assert 30.0 <= event["elapsed_s"] <= 30.07
+        for sample in (e for e in events if e["event"] == "sample"):
+            assert sample["body_measured_rad"] == list(range(29))
+            assert sample["body_measured_velocity_rad_s"] == [-i for i in range(29)]
+            assert sample["body_estimated_torque_nm"] == [i/2 for i in range(29)]
+            assert len(sample["target"]) == len(sample["measured"]) == 14
         assert all(e["pelvis_roll_rad"] == .01 and e["pelvis_pitch_rad"] == -.02
                    for e in events if e["event"] == "sample")
         assert events[-2]["event"] == "normal_release_complete"
@@ -461,7 +468,8 @@ def test_pelvis_fault_records_original_guard_sample_and_preserves_other_faults()
 
     arm = Arm()
     arm.config = SimpleNamespace(max_tilt_rad=.05)
-    state = SimpleNamespace(tick=189, imu_state=SimpleNamespace(rpy=[-.031, .052, .4]))
+    state = SimpleNamespace(tick=189, imu_state=SimpleNamespace(rpy=[-.031, .052, .4], quaternion=[1., 0., 0., 0.]),
+                            motor_state=[SimpleNamespace(q=i, dq=-i, tau_est=i/2) for i in range(35)])
     arm.error = None
     assert arm._check_state(state) == 189
     for text in ("Pelvis tilt exceeds the reviewed live-gravity envelope", "Other SDK fault"):
@@ -473,7 +481,9 @@ def test_pelvis_fault_records_original_guard_sample_and_preserves_other_faults()
         if text.startswith("Pelvis"):
             assert arm.fault_context == {
                 "reason": "pelvis_tilt", "robot_tick": 189, "pelvis_roll_rad": -.031,
-                "pelvis_pitch_rad": .052, "limit_rad": .05,
+                "pelvis_pitch_rad": .052, "limit_rad": .05, "body_measured_rad": list(range(29)),
+                "body_measured_velocity_rad_s": [-i for i in range(29)], "body_estimated_torque_nm": [i/2 for i in range(29)],
+                "pelvis_quaternion_wxyz": [1., 0., 0., 0.],
             }
         else:
             assert arm.fault_context is None

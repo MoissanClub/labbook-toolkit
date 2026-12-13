@@ -85,6 +85,17 @@ HANDOFF = {
 }
 
 
+def body_measurement(state):
+    """Copy the 29 body motor slots from one LowState, excluding the arm weight slot."""
+    motors = state.motor_state[:29]
+    return {
+        "body_measured_rad": [m.q for m in motors],
+        "body_measured_velocity_rad_s": [m.dq for m in motors],
+        "body_estimated_torque_nm": [m.tau_est for m in motors],
+        "pelvis_quaternion_wxyz": list(state.imu_state.quaternion),
+    }
+
+
 class PelvisTiltDiagnostics:
     """Attach the triggering IMU sample to a tilt fault from the pinned SDK."""
 
@@ -99,6 +110,8 @@ class PelvisTiltDiagnostics:
                     "pelvis_roll_rad": float(roll), "pelvis_pitch_rad": float(pitch),
                     "limit_rad": self.config.max_tilt_rad,
                 }
+            if self.fault_context is not None:
+                self.fault_context.update(robot_tick=int(state.tick), **body_measurement(state))
             raise
 
 
@@ -326,6 +339,8 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
             state = robot.observation()
             observed_at = time.monotonic() - begin
             tick = robot.tick
+            body = body_measurement(robot.state)
+            received_at = robot.state_at - begin
             roll, pitch = robot.state.imu_state.rpy[:2]
             weight = robot.transport.last_active_weight
             applied = robot.previous.tolist()
@@ -341,7 +356,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
             host_command_started_s=command_started, host_observation_read_s=observed_at,
             target=target.tolist(), measured=q.tolist(), measured_velocity=dq.tolist(),
             robot_tick=tick, pelvis_roll_rad=float(roll), pelvis_pitch_rad=float(pitch),
-            last_sdk_command=applied, sdk_weight=weight, **timing,
+            last_sdk_command=applied, sdk_weight=weight, host_state_received_s=received_at, **body, **timing,
             measured_torque=[state[k.removesuffix(".q") + ".tau"] for k in keys],
         )
         return q, dq

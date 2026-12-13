@@ -245,6 +245,9 @@ def execute(args):
         raise ValueError("Python did not load the reviewed Arm SDK checkout.")
     if tuple(g1_arm_sdk.ARM_KEYS) != ARM_KEYS:
         raise ValueError("The reviewed Arm SDK joint order does not match this tool.")
+    body_joints = sorted(g1_arm_sdk.G1_29_JointIndex, key=lambda joint: joint.value)
+    if [joint.value for joint in body_joints] != list(range(29)):
+        raise ValueError("Expected G1-29 body feedback in motor slots 0 through 28.")
     validation = runpy.run_path(str(sdk / SDK_FILES[1]))
     handoff = HANDOFF
     reference = None
@@ -352,6 +355,8 @@ def execute(args):
         log.write(json.dumps({
             "event": "header", "plan_sha256": digest(raw), "contract_sha256": digest(contract_raw),
             "label": args.label, "stretch": args.stretch, "joint_order": ARM_KEYS,
+            "body_joint_order": [f"{joint.name}.q" for joint in body_joints],
+            "urdf_sha256": plan["profile"]["urdf_sha256"],
             "replay_scope": scope,
             "position_stream": plan["provenance"]["position_stream"],
             "source_clock": plan["provenance"]["source_clock"],
