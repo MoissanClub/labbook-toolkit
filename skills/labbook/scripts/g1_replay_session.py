@@ -1,5 +1,6 @@
 """Operator-facing phases for the reviewed G1 arm SDK."""
 
+from collections import namedtuple
 from contextlib import contextmanager
 import json
 import math
@@ -84,19 +85,64 @@ HANDOFF = {
 }
 
 
+class PelvisTiltDiagnostics:
+    """Attach the triggering IMU sample to a tilt fault from the pinned SDK."""
+
+    def _check_state(self, state):
+        try:
+            return super()._check_state(state)
+        except RuntimeError as error:
+            if str(error) == "Pelvis tilt exceeds the reviewed live-gravity envelope":
+                roll, pitch = state.imu_state.rpy[:2]
+                self.fault_context = {
+                    "reason": "pelvis_tilt", "robot_tick": int(state.tick),
+                    "pelvis_roll_rad": float(roll), "pelvis_pitch_rad": float(pitch),
+                    "limit_rad": self.config.max_tilt_rad,
+                }
+            raise
+
+
+# The pinned Arm SDK reads these fields from LowState. Snapshot them at receipt so
+# repeated SDK deepcopy() calls under the publisher lock can share immutable data.
+_Motor = namedtuple("_Motor", "q dq tau_est")
+_IMU = namedtuple("_IMU", "quaternion rpy")
+
+
+class ReplayState(namedtuple("_ReplayState", "tick mode_pr mode_machine motor_state imu_state")):
+    __slots__ = ()
+
+    @classmethod
+    def from_message(cls, message):
+        imu = message.imu_state
+        return cls(message.tick, message.mode_pr, message.mode_machine,
+                   tuple(_Motor(m.q, m.dq, m.tau_est) for m in message.motor_state),
+                   _IMU(tuple(imu.quaternion), tuple(imu.rpy)))
+
+    def __deepcopy__(self, memo):
+        return self
+
+
 class HandoffTransport:
     """Set the arm weight before the pinned transport computes the packet CRC."""
 
-    def __init__(self, transport, weight_slot):
+    def __init__(self, transport, weight_slot, *, compact_feedback=False):
         self.transport = transport
         self.weight_slot = weight_slot
+        self.compact_feedback = compact_feedback
+        self.write_count = 0
+        self.last_write_started = self.last_write_finished = None
         # Requested/last active weight are accessed under the SDK publisher lock.
         self.fade_started = None
         self.weight_writes = []
         self.last_active_weight = None
 
     def connect(self, config, callback):
-        self.transport.connect(config, callback)
+        if self.compact_feedback:
+            def receive(message):
+                callback(ReplayState.from_message(message))
+            self.transport.connect(config, receive)
+        else:
+            self.transport.connect(config, callback)
 
     def enable_writer(self):
         self.transport.enable_writer()
@@ -114,7 +160,11 @@ class HandoffTransport:
             due = int((time.monotonic() - self.fade_started) / WEIGHT_INTERVAL)
             fade_step = min(len(self.weight_writes), due, WEIGHT_STEPS)
             slot.q = (WEIGHT_STEPS - fade_step) / WEIGHT_STEPS
+        started = time.monotonic()
         self.transport.write(command)
+        self.last_write_finished = time.monotonic()
+        self.last_write_started = started
+        self.write_count += 1
         if active_packet:
             self.last_active_weight = slot.q
             if fade_step == len(self.weight_writes):
@@ -124,35 +174,86 @@ class HandoffTransport:
         self.transport.close()
 
 
-def validate_home(cfg, initial, return_from):
+def validate_path(cfg, targets, home, *, acquisition=None):
+    """Validate the path bounds offline, then the actual displacement envelope on acquisition."""
     import numpy as np
 
-    if np.any(np.asarray(cfg.lower) > 0) or np.any(np.asarray(cfg.upper) < 0):
-        raise ValueError("Zero home is outside the reviewed joint bounds.")
-    if np.max(np.abs(initial)) > cfg.max_displacement:
-        raise ValueError("Zero home exceeds reviewed displacement from the acquisition pose.")
-    if np.max(np.abs(return_from)) >= HOME_TOLERANCE + HOME_TIMEOUT * cfg.max_velocity:
+    points = np.vstack((targets, home))
+    if points.shape[1] != 14 or not np.isfinite(points).all():
+        raise ValueError("Replay and home require 14 finite arm joint angles.")
+    if np.any(points < cfg.lower) or np.any(points > cfg.upper):
+        raise ValueError("A trace or home target is outside the reviewed joint bounds.")
+    if acquisition is None:
+        # Every target must fit within +/- max_displacement of one possible start.
+        if np.any(np.ptp(points, axis=0) > 2 * cfg.max_displacement):
+            raise ValueError("No acquisition pose can cover both trace and home within the reviewed displacement.")
+        return
+    acquisition = np.asarray(acquisition)
+    if (acquisition.shape != (14,) or not np.isfinite(acquisition).all()
+            or np.any(acquisition < cfg.lower) or np.any(acquisition > cfg.upper)):
+        raise ValueError("Invalid measured acquisition pose or outside the reviewed joint bounds.")
+    if np.any(np.abs(points - acquisition) > cfg.max_displacement):
+        raise ValueError("Trace or home exceeds reviewed displacement from the live acquisition pose.")
+
+
+def phase_bounds(cfg, start, end, margin):
+    """Limit each joint to this phase's endpoints and margin within its absolute bounds."""
+    import numpy as np
+
+    return (np.maximum(cfg.lower, np.minimum(start, end) - margin),
+            np.minimum(cfg.upper, np.maximum(start, end) + margin))
+
+
+def validate_motion_limits(cfg, limits, points):
+    import numpy as np
+
+    for field in ("target_duration_s", "transition_velocity_rad_s", "transition_acceleration_rad_s2", "trace_displacement_rad"):
+        value = limits[field]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"Expected a positive finite {field}.")
+    if "trace_tracking_margin_rad" in limits:
+        margin = limits["trace_tracking_margin_rad"]
+        if type(margin) not in (int, float) or not 0 < margin <= min(cfg.max_tracking_error, limits["trace_displacement_rad"]):
+            raise ValueError("Per-joint trace margin must fit the tracking and excursion limits.")
+    if (limits["transition_velocity_rad_s"] > cfg.max_velocity
+            or limits["transition_acceleration_rad_s2"] > cfg.max_acceleration):
+        raise ValueError("Transition rates exceed the reviewed SDK limits.")
+    span = np.max(np.asarray(cfg.upper) - cfg.lower)
+    if cfg.max_displacement != span:
+        raise ValueError("The SDK session displacement must match the widest reviewed joint range.")
+    low, high = phase_bounds(cfg, points[0], points[0], limits["trace_displacement_rad"])
+    if np.any(points < low) or np.any(points > high):
+        raise ValueError("The recorded trace exceeds its reviewed displacement from frame one.")
+
+
+def validate_home(cfg, initial, return_from, home=None):
+    """The hold-only stage retains its direct five-second return."""
+    import numpy as np
+
+    home = np.asarray(HANDOFF["home_target_rad"] if home is None else home)
+    validate_path(cfg, return_from, home, acquisition=initial)
+    if np.max(np.abs(return_from - home)) >= HOME_TOLERANCE + HOME_TIMEOUT * cfg.max_velocity:
         raise ValueError("Reviewed speed cannot reach the home tolerance within five seconds.")
 
 
-def controlled_release(robot, cfg, keys, send, poll, record, announce):
+def controlled_release(robot, cfg, keys, send, poll, record, announce, home=None):
     import numpy as np
 
-    zero = np.zeros(len(keys))
+    home = np.asarray(HANDOFF["home_target_rad"] if home is None else home)
 
     def update(phase):
         if poll() == "stop":
             raise EmergencyStop("Operator stopped the stock-controller handback.")
-        return send(phase, zero)[0]
+        return send(phase, home)[0]
 
-    announce("Returning both arms to zero. S requests Damping.")
+    announce("Returning both arms to the reviewed home pose. S requests Damping.")
     started = time.monotonic()
     while True:
         measured = update("return_home")
         now = time.monotonic()
         if now - started >= HOME_TIMEOUT:
-            raise RuntimeError("Both arms did not reach zero within five seconds.")
-        if np.all(np.abs(measured) < HOME_TOLERANCE):
+            raise RuntimeError("Both arms did not reach home within five seconds.")
+        if np.all(np.abs(measured - home) < HOME_TOLERANCE):
             break
         time.sleep(cfg.period_s)
 
@@ -199,10 +300,11 @@ def wait_regular(read_mode, controls, record, announce):
         time.sleep(0.05)
 
 
-def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, announce, stretch, stage="replay",
-        *, read_mode):
+def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, stage="replay",
+        *, read_mode, home=None, motion_limits=None):
     import numpy as np
 
+    home = np.asarray(HANDOFF["home_target_rad"] if home is None else home)
     dq_keys = tuple(key.removesuffix(".q") + ".dq" for key in keys)
     begin = time.monotonic()
     paused_time = 0.0
@@ -224,15 +326,22 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
             state = robot.observation()
             observed_at = time.monotonic() - begin
             tick = robot.tick
+            roll, pitch = robot.state.imu_state.rpy[:2]
             weight = robot.transport.last_active_weight
             applied = robot.previous.tolist()
+            timing = {}
+            if getattr(robot.transport, "last_write_finished", None) is not None:
+                timing = {"sdk_write_count": robot.transport.write_count,
+                          "sdk_last_write_started_s": robot.transport.last_write_started - begin,
+                          "sdk_last_write_finished_s": robot.transport.last_write_finished - begin}
         q = np.array([state[k] for k in keys])
         dq = np.array([state[k] for k in dq_keys])
         record(
             "sample", phase=phase, trace_time_s=trace_time,
             host_command_started_s=command_started, host_observation_read_s=observed_at,
             target=target.tolist(), measured=q.tolist(), measured_velocity=dq.tolist(),
-            robot_tick=tick, last_sdk_command=applied, sdk_weight=weight,
+            robot_tick=tick, pelvis_roll_rad=float(roll), pelvis_pitch_rad=float(pitch),
+            last_sdk_command=applied, sdk_weight=weight, **timing,
             measured_torque=[state[k.removesuffix(".q") + ".tau"] for k in keys],
         )
         return q, dq
@@ -273,12 +382,32 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
         announce(message)
         record("phase", phase=name)
 
+    def set_motion_bounds(name, start, end, margin, velocity, acceleration):
+        low, high = phase_bounds(cfg, start, end, margin)
+        if name == "trace" and "trace_tracking_margin_rad" in motion_limits:
+            # A larger left-arm gesture must not grant the same travel to the held right arm.
+            tracking_margin = motion_limits["trace_tracking_margin_rad"]
+            low = np.maximum(low, np.min(positions, axis=0) - tracking_margin)
+            high = np.minimum(high, np.max(positions, axis=0) + tracking_margin)
+        # The pinned SDK owns a private config copy. Its publisher, send() and
+        # feedback guards read these bounds under the same lock.
+        with robot.lock:
+            robot.config.lower = low.tolist()
+            robot.config.upper = high.tolist()
+            robot.config.max_velocity = velocity
+            robot.config.max_acceleration = acceleration
+        record("motion_bounds", phase=name, lower_rad=low.tolist(), upper_rad=high.tolist(),
+               max_velocity_rad_s=velocity, max_acceleration_rad_s2=acceleration)
+
     def settle(name, target):
         end = replay_clock() + 2.0
+        tolerance = cfg.max_tracking_error
+        if name == "pre_replay":
+            tolerance = min(tolerance, motion_limits.get("trace_tracking_margin_rad", motion_limits["trace_displacement_rad"]))
         while True:
             controls(name)
             q, dq = send(name, target)
-            if np.max(abs(q - target)) <= cfg.max_tracking_error and np.max(abs(dq)) <= min(0.02, cfg.max_measured_velocity):
+            if np.max(abs(q - target)) <= tolerance and np.max(abs(dq)) <= min(0.02, cfg.max_measured_velocity):
                 return
             if replay_clock() >= end:
                 raise RuntimeError(f"{name} did not settle within the reviewed position tolerance.")
@@ -286,16 +415,49 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
 
     def ramp(name, initial, target):
         distance = float(np.max(abs(target - initial)))
-        duration = max(cfg.period_s, 2 * distance / cfg.max_velocity, math.sqrt(6 * distance / cfg.max_acceleration))
-        started = replay_clock()
+        velocity = motion_limits["transition_velocity_rad_s"]
+        acceleration = motion_limits["transition_acceleration_rad_s2"]
+        set_motion_bounds(name, initial, target, cfg.max_tracking_error, velocity, acceleration)
+        # Cubic smoothstep has peak speed 1.5*d/T and peak acceleration 6*d/T².
+        duration = max(motion_limits["target_duration_s"], 1.5 * distance / velocity,
+                       math.sqrt(6 * distance / acceleration))
+        record("transition", phase=name, start_rad=initial.tolist(), target_rad=target.tolist(),
+               duration_s=duration, target_duration_s=motion_limits["target_duration_s"])
+        started = previous_time = replay_clock()
+        elapsed = 0.0
+        requested = measured = initial
+        stalled_since = None
+        # Keep the next request within the final settling tolerances of live feedback.
+        pose_margin = motion_limits.get("trace_tracking_margin_rad", motion_limits["trace_displacement_rad"])
+        lead_limit = min(cfg.max_tracking_error, pose_margin
+                         if name == "pre_replay" else HOME_TOLERANCE)
         while True:
-            controls(name)
-            u = min((replay_clock() - started) / duration, 1.0)
-            send(name, initial + (target - initial) * (u*u*(3-2*u)))
-            if u >= 1:
+            if name == "return_home_ramp":
+                if poll() == "stop":
+                    raise EmergencyStop("Operator stopped the return to standing home.")
+            else:
+                controls(name)
+            now = replay_clock()
+            dt = max(0.0, now - previous_time)
+            previous_time = now
+            if dt > cfg.command_timeout_s:
+                raise RuntimeError(f"{name} command deadline missed.")
+            next_elapsed = min(duration, elapsed + dt)
+            u = next_elapsed / duration
+            candidate = target if u == 1.0 else initial + (target - initial) * (u*u*(3-2*u))
+            if np.max(abs(candidate - measured)) <= lead_limit:
+                elapsed, requested = next_elapsed, candidate
+                stalled_since = None
+            elif stalled_since is None:
+                stalled_since = now
+            elif now - stalled_since >= 2.0:
+                raise RuntimeError(f"{name} could not track the ramp within the reviewed tolerance.")
+            measured, _ = send(name, requested)
+            if elapsed == duration or distance == 0:
+                record("ramp_target_sent", phase=name, elapsed_s=replay_clock() - started,
+                       requested_duration_s=duration)
                 break
             time.sleep(cfg.period_s)
-        settle(name, target)
 
     def checkpoint(name, target, message):
         announce(message)
@@ -305,16 +467,11 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
             time.sleep(cfg.period_s)
         record("operator_continue", phase=name)
 
-    def validate_start(initial):
-        if np.max(abs(initial - expected_start)) > cfg.max_tracking_error:
-            raise ValueError("Measured starting pose differs from the reviewed starting pose.")
-        if np.max(abs(positions - initial)) > cfg.max_displacement:
-            raise ValueError("Trajectory exceeds reviewed displacement from the measured starting pose.")
-
     def validate_acquisition(initial):
-        validate_home(cfg, initial, initial if stage == "hold" else positions)
-        if stage != "hold":
-            validate_start(initial)
+        if stage == "hold":
+            validate_home(cfg, initial, initial, home)
+        else:
+            validate_path(cfg, positions, home, acquisition=initial)
 
     stopped = None
     activated = False
@@ -335,7 +492,7 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
         while True:
             wait_regular(read_mode, controls, record, announce)
             validate_acquisition(observe()[0])
-            announce("Regular mode confirmed. Check the clear return path to zero. Press Enter to acquire arm control at the current measured pose.")
+            announce("Regular mode confirmed. Check the clear return path to home. Press Enter to acquire arm control at the current measured pose.")
             while read_mode() == REGULAR_STANDING:
                 if controls("readiness check") == "continue":
                     break
@@ -363,6 +520,9 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
             else:
                 phase("pre_replay", "Moving to the first recorded pose.")
                 ramp("pre_replay", initial, positions[0])
+                settle("pre_replay", positions[0])
+                set_motion_bounds("trace", positions[0], positions[0], motion_limits["trace_displacement_rad"],
+                                  cfg.max_velocity, cfg.max_acceleration)
                 if stage == "replay":
                     checkpoint("ready_to_replay", positions[0], "Holding the first pose. Press Enter to replay.")
                     phase("replay", "Starting the recorded trajectory.")
@@ -381,7 +541,10 @@ def run(robot, cfg, keys, times, positions, expected_start, poll, log, damp, ann
             early_complete = True
             record("operator_complete")
 
-        controlled_release(robot, cfg, keys, send, poll, record, announce)
+        if stage != "hold":
+            phase("return_home_ramp", "Moving from the current arm pose to the reviewed home pose.")
+            ramp("return_home_ramp", observe()[0], home)
+        controlled_release(robot, cfg, keys, send, poll, record, announce, home)
     except CompleteReplay:
         early_complete = True
         record("operator_complete")

@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 
+
 def load_trace(path, segment):
     if path.suffix.lower() == ".json":
         plan = json.loads(path.read_text())
@@ -65,7 +66,7 @@ def load_trace(path, segment):
 
 def model_name(column):
     name = column.removesuffix(".q")
-    if re.fullmatch(r"k(?:Left|Right)(?:Shoulder(?:Pitch|Roll|Yaw)|Elbow|Wrist(?:Roll|Pitch|Yaw))", name):
+    if re.fullmatch(r"k(?:(?:Left|Right)(?:Shoulder(?:Pitch|Roll|Yaw)|Elbow|Wrist(?:Roll|Pitch|Yaw)|Hip(?:Pitch|Roll|Yaw)|Knee|Ankle(?:Pitch|Roll))|Waist(?:Pitch|Roll|Yaw))", name):
         return re.sub(r"(?<!^)(?=[A-Z])", "_", name[1:]).lower() + "_joint"
     return name
 
@@ -433,6 +434,7 @@ def main():
     parser.add_argument("--review", action="store_true", help="Write a reproducibility report beside the input trace")
     parser.add_argument("--learning", action="append", default=[], help="Add a reviewer observation to the review")
     parser.add_argument("--no-transitions", action="store_true", help="Initialize at the trace start for historical replay")
+    parser.add_argument("--home-position", type=Path, help="Shared labbook home for the traced hinges at start and return")
     parser.add_argument("--initial-keyframe", help="Named MuJoCo keyframe for the pre-run pose and state")
     parser.add_argument("--transition-speed", type=float, default=0.25, help="Transition target rate in rad/s or m/s")
     parser.add_argument("--transition-tolerance", type=float, default=0.02, help="Transition position tolerance in joint units")
@@ -445,6 +447,8 @@ def main():
     )
     if not all(math.isfinite(value) and value > 0 for value in transition_limits):
         parser.error("Transition speed, tolerances, and settling timeout must be finite and positive.")
+    if args.home_position and (args.initial_keyframe or args.no_transitions or args.mode != "physics"):
+        parser.error("--home-position requires physics transitions and supplies their starting pose.")
     if args.initial_keyframe and (args.mode != "physics" or args.no_transitions):
         parser.error("--initial-keyframe requires physics replay with transitions.")
     if args.review and args.mode != "physics":
@@ -515,6 +519,19 @@ def main():
             mujoco.mj_resetDataKeyframe(model, data, keyframe)
         joints = resolve_joints(mujoco, model, columns, mapping)
         addresses = [int(model.jnt_qposadr[joint]) for joint in joints]
+        if args.home_position:
+            from home_position import load_home_position
+
+            home, home_sha = load_home_position(args.home_position)
+            for joint, address in zip(joints, addresses, strict=True):
+                name = model.joint(joint).name
+                if model.jnt_type[joint] != mujoco.mjtJoint.mjJNT_HINGE or name not in home["joint_positions_rad"]:
+                    raise ValueError(f"No angular home position for model joint {name}.")
+                q = home["joint_positions_rad"][name]
+                low, high = model.jnt_range[joint]
+                if model.jnt_limited[joint] and not low <= q <= high:
+                    raise ValueError(f"Home position exceeds model limits for {name}.")
+                data.qpos[address] = q
         controls = position_actuators(mujoco, model, joints, args.motor_gains) if args.mode == "physics" else None
         if controls is not None:
             for column, (actuator, gear) in enumerate(controls):
@@ -558,6 +575,8 @@ def main():
             "reference": str(args.reference) if args.reference else None,
             "reference_segment": reference_segment if reference is not None else None,
         }
+        if args.home_position:
+            report["inputs"]["home_position"] = {"id": home["id"], "sha256": home_sha}
         if reference is not None:
             report["command_tracking"] = summarize(columns, results, len(frames), None, args.mode)
         if args.mode == "physics":

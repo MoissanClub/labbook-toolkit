@@ -14,6 +14,7 @@ code:
       dirty: false
       snapshot_ref: "" # required if commit alone does not identify what ran
 reproduction:
+  home_position_ref: "" # versioned home-position JSON path and SHA-256 when used
   launch:
     command: ""
     working_directory: ""

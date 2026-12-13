@@ -33,11 +33,21 @@ Execution rejects legacy or command-derived plans without this provenance.
 Review the motion and starting pose in MuJoCo. The same capture evidence
 can support a separate hardware plan with a smaller motion envelope.
 
+Pass the same `--home-position FILE` to template, check, rehearse and execute to
+use a named stance. The runner checks robot identity, URDF hash, all 29 named
+positions and the contract’s home digest. The 14 arm entries determine the
+handback target. Rehearsals with a named home start the arm simulation at
+that pose. Omitting the option selects the historical zero-home scope.
+
 ## Hardware phases and voice
 
 Use the clean SDK checkout at `87e29c262105ed724c41a98b9c619346d3f985e5`.
 Choose `--stage hold` for a three-second hold of the live acquisition pose,
 `--stage static` for the first trace pose, or `--stage replay` for the trajectory.
+Static and replay contracts specify `motion_limits.transition_velocity_rad_s`,
+`transition_acceleration_rad_s2` and `trace_displacement_rad`. Their SDK session displacement
+covers the widest reviewed joint range. Narrower phase bounds are installed under the publisher
+lock for the approach, trace and return. Hold-only contracts keep their acquisition-relative guard.
 Generate an unsigned draft with `template` using the same plan, URDF, label,
 SDK, stage and stretch as the later run. Review each stage separately.
 `rehearse` accepts a draft and runs the operator workflow using the SDK’s MuJoCo
@@ -75,19 +85,31 @@ It uses a speech program with an English voice (`say`, `espeak-ng`,
 at the operator's location during the actuation-disabled rehearsal.
 
 1. **Pre-replay** waits for Enter before full-weight acquisition, records the measured starting
-   pose, approaches the first target, and waits for **Enter** after settling.
+   pose, ramps from that pose to the first trace target, and waits for **Enter** after settling.
+   Acquisition may start anywhere within the reviewed arm joint limits. For each joint the
+   SDK enforces the interval between its live angle and its first target, with the reviewed
+   tracking margin on both sides, clipped to the joint limits. Long approaches take longer.
+   Each ramp targets the draft’s `motion_limits.target_duration_s` of elapsed time (30 s on PC2).
+   A longer distance can stretch the cubic profile to respect speed and acceleration limits.
+   Operator pauses and time spent waiting for feedback do not advance the profile. The target
+   stays put when the next point would exceed the tracking tolerance. Two seconds of continuous
+   inability to advance triggers a fault. Settling, operator inspection and handback add time.
+   The JSONL records the scheduled duration and elapsed time to the final target.
+   The same policy applies when returning to standing home. Review clearance for the actual path.
 2. **Replay** announces the start and runs at one-fifth the recorded
    source-time speed by default (`--stretch 5`). `--stretch 1` preserves
    the recorded source-time duration and is the highest permitted speed;
-   reviewed joint limits still apply. The tool
+   the trace excursion cap applies per joint relative to frame one, including during the inspection holds. The tool
    holds the final target after settling and waits for **Enter**.
-3. **Handback** commands zero radians for all 14 arm joints and waits up to five
-   seconds for every measured angle to satisfy `abs(q) < 0.05`. The arm publisher then
+3. **Handback** for static and replay ramps from the measured arm pose to the reviewed home
+   using the same velocity and acceleration bounds as pre-replay. This also applies to C during
+   the approach or trace. The hold-only stage commands home directly. At home the runner waits up to five
+   seconds for every measured angle to satisfy `abs(q - home) < 0.05`. The arm publisher then
    writes 101 arm weights from 1 to 0 at nominal 20 ms intervals while the
    same SDK publisher continues sending guarded joint commands. The final
    zero-weight write is logged before closing. S and Ctrl-C remain active.
    A failed return or write after acquisition takes the existing fault and
-   Damping path. Review both arms’ travel to zero even for a hold-only run.
+   Damping path. Review both arms’ travel to the selected home even for a hold-only run.
    The runner checks the home envelope against live feedback before acquisition.
    A successful host write leaves actual stock takeover for the operator to verify.
    [Unitree G1-29 source](https://github.com/unitreerobotics/xr_teleoperate/blob/7e5026e4732cf166bcd1210d7958a75575d5fc95/teleop/robot_control/robot_arm.py)
@@ -97,16 +119,12 @@ at the operator's location during the actuation-disabled rehearsal.
 | `Enter` | Proceed from the announced checkpoint | Start replay or start the post-replay return after the operator has checked the held pose. |
 | `P` | Pause or resume | Freeze the phase clock and hold the last requested target. The arm may continue settling toward that target. Press `P` again to resume from the frozen phase time. |
 | `S` or `Ctrl-C` | Emergency stop requesting Damping | End the sequence, stop and release the arm writer, and invoke the reviewed Damping command. Verify the resulting robot mode independently. |
-| `C` | Complete and release to stock | Before acquisition, close the session. After acquisition, end replay early and run the same zero-home handback. |
+| `C` | Complete and release to stock | Before acquisition, close the session. After acquisition, end replay early and run the same reviewed handback. |
 
 The hardware contract must cover the exact plan and URDF hashes and the
 robot, firmware, operating mode, stop procedure, control ownership,
 support, and motion envelope. The existing Arm SDK validator checks
-that contract. Add the reviewed damping command's SHA‑256 under
-`emergency_damping.sha256` and set `emergency_damping.reviewed` to true
-only after the robot-host command and the mode handover have been reviewed.
-The command must be a standalone executable and return promptly. Exercise
-the independent lab stop as part of the approved rehearsal.
+that contract. Use the offline `review` subcommand with the stage draft, Damping executable and a fresh output path for the signed setup. It checks the plan and scope, presents the setup to the operator, and validates the completed review with the SDK. On the left-outward PC2 launcher, `bash pc2.sh review hold` saves and reuses the matching approval. Repeat reviews cover changes to the approved scope. Physical conditions and live readiness still require verification at each run.
 
 ```sh
 python3 scripts/replay_unitree_g1.py execute \
@@ -118,6 +136,8 @@ python3 scripts/replay_unitree_g1.py execute \
 ```
 
 ## Post-replay evidence
+
+Arm samples include pelvis IMU roll and pitch in radians at the recorded robot tick. On a live-gravity tilt fault the SDK context includes both angles from the triggering sample and the configured absolute limit.
 
 The JSONL opens before connection and records plan, contract and damping
 command hashes, the `published_observed` position stream, `source_time_s`
@@ -135,3 +155,9 @@ pre- and post-replay endpoints separately. Record return, stock release,
 or Damping readback as its own observation.
 
 - [Pinned Arm SDK and contract validator](https://github.com/MoissanClub/lerobot/tree/87e29c262105ed724c41a98b9c619346d3f985e5)
+
+### Measured ramp timing
+
+For a timed segment the movement duration can leave time for settling within an operator-selected arrival goal. Use the acquisition-to-checkpoint or transition-to-home measurements to evaluate arrival. The SDK timing revision accepts an explicitly bounded elapsed integration step and skips missed publisher slots. Run logs include successful write counts, timestamps, measured joints and IMU tilt. Physical tracking and balance guards can extend or stop a ramp.
+
+A replay setup can specify `trace_tracking_margin_rad` in addition to the total excursion from frame one. During playback, each joint is limited to its own recorded range plus that margin, clipped to both the URDF range and the overall excursion. Approach and first-pose settling use the same margin. Record the plan hash, playback stretch, numeric bounds and clock when moving from a static test to a dynamic segment.

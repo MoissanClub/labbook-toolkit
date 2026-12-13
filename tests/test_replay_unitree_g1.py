@@ -232,7 +232,7 @@ def test_mode_change_at_enter_requires_fresh_confirmation(monkeypatch):
     cfg = SimpleNamespace(lower=zero-2, upper=zero+2, max_displacement=.05, max_velocity=.1)
     monkeypatch.setattr(session.time, "sleep", lambda seconds: None)
     with pytest.raises(ActivationReached):
-        session.run(robot, cfg, REPLAY.ARM_KEYS, [0], [zero], zero, poll, log,
+        session.run(robot, cfg, REPLAY.ARM_KEYS, [0], [zero], poll, log,
                     lambda: pytest.fail("unexpected Damping"), prompts.append, 1, "hold",
                     read_mode=lambda: mode)
     assert activated == [(501, 0)]
@@ -280,3 +280,219 @@ def test_read_only_mode_check_waits_then_exits(monkeypatch, capsys):
     REPLAY.check_mode(SimpleNamespace(network_interface="test", domain_id=0))
     output = capsys.readouterr().out
     assert output.index("Use the controller") < output.index("stationary standing") < output.index("PASS:")
+
+
+def test_saved_home_checks_relative_travel_and_prevents_premature_fade():
+    import numpy as np
+    import pytest
+    from g1_replay_session import controlled_release, validate_home, EmergencyStop
+    home = np.full(14, .98)
+    cfg = SimpleNamespace(lower=[-2]*14, upper=[2]*14, max_displacement=.05, max_velocity=.1, period_s=0)
+    validate_home(cfg, home+.01, home+.02, home)
+    with pytest.raises(ValueError, match="displacement"):
+        validate_home(cfg, np.zeros(14), home, home)
+    def send(phase, target):
+        assert phase == "return_home"
+        np.testing.assert_array_equal(target, home)
+        return np.zeros(14), np.zeros(14)
+    keys = iter(["", "stop"])
+    with pytest.raises(EmergencyStop):
+        controlled_release(None, cfg, REPLAY.ARM_KEYS, send, lambda: next(keys), None, lambda msg: None, home)
+
+
+def test_live_start_envelope_is_checked_against_every_trace_target_and_home():
+    import numpy as np
+    import pytest
+    from g1_replay_session import validate_path
+
+    home = np.full(14, .25)
+    points = np.array([np.zeros(14), np.full(14, -.4)])
+    cfg = SimpleNamespace(lower=[-2]*14, upper=[2]*14, max_displacement=.5)
+    validate_path(cfg, points, home)
+    validate_path(cfg, points, home, acquisition=np.full(14, -.1))
+    with pytest.raises(ValueError, match="live acquisition"):
+        validate_path(cfg, points, home, acquisition=np.full(14, .2))
+    with pytest.raises(ValueError, match="live acquisition"):
+        validate_path(cfg, points, home, acquisition=np.full(14, -.3))
+    with pytest.raises(ValueError, match="Invalid measured"):
+        validate_path(cfg, points, home, acquisition=np.full(14, np.nan))
+    with pytest.raises(ValueError, match="No acquisition pose"):
+        validate_path(cfg, points, np.full(14, .8))
+
+
+def test_replay_transitions_use_live_start_and_standing_home(monkeypatch):
+    import json
+    from io import StringIO
+    from threading import RLock
+    import numpy as np
+    import pytest
+    import g1_replay_session as session
+
+    now = 0.0
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+    monkeypatch.setattr(session.time, "monotonic", lambda: now)
+    monkeypatch.setattr(session.time, "sleep", advance)
+
+    keys = REPLAY.ARM_KEYS
+    start = np.full(14, .35)
+    first = np.full(14, -.1)
+    last = np.full(14, .1)
+    last[7:] = first[7:]  # Held arm stays inside its own trace envelope.
+    home = np.full(14, .2)
+    cfg = SimpleNamespace(lower=[-2]*14, upper=[2]*14, max_displacement=4.0,
+                          max_tracking_error=.02, max_velocity=.2, max_acceleration=.8,
+                          period_s=.02, command_timeout_s=.1, max_measured_velocity=.5)
+
+    # Motion follows each command exactly to isolate phase ordering and targets.
+    state = {k.replace(".q", suffix): 0.0 for k in keys for suffix in (".dq", ".tau")}
+    state.update(zip(keys, start))
+    robot = SimpleNamespace(connect=lambda: None, observation=lambda: state,
+                            activate=lambda: None, initial=start, close=lambda: None,
+                            lock=RLock(), state=SimpleNamespace(imu_state=SimpleNamespace(rpy=[.01, -.02, 0.])),
+                            config=SimpleNamespace(**vars(cfg)), transport=SimpleNamespace(last_active_weight=1.0),
+                            tick=0, previous=start, writer=False, fault_context=None)
+    def send(command):
+        advance(.014)  # 34 ms between replay requests with the 20 ms test period.
+        robot.previous = np.array([command[k] for k in keys])
+        assert np.all(robot.previous >= robot.config.lower) and np.all(robot.previous <= robot.config.upper)
+        if not stuck:
+            state.update(command)
+    robot.send = send
+    def release(robot, cfg, keys, send, poll, record, announce, home):
+        np.testing.assert_allclose(robot.previous, home, atol=1e-14)
+        record("normal_release_complete")
+    monkeypatch.setattr(session, "controlled_release", release)
+    for early, stuck in ((False, False), (True, False), (False, True)):
+        state.update(zip(keys, start))
+        cancel_sent = False
+        def poll():
+            nonlocal cancel_sent
+            if early and not cancel_sent and start[0] - state[keys[0]] > .15:
+                cancel_sent = True
+                return "complete"
+            return "continue"
+        log = StringIO()
+        damping_events = []
+        def execute():
+            session.run(robot, cfg, keys, [0, .5], np.array([first, last]), poll, log,
+                        lambda: damping_events.append(True), lambda msg: None, 1,
+                        read_mode=lambda: session.REGULAR_STANDING, home=home,
+                        motion_limits={"target_duration_s": 30., "trace_displacement_rad": .21, "trace_tracking_margin_rad": .015,
+                                       "transition_velocity_rad_s": .15, "transition_acceleration_rad_s2": .5})
+        if stuck:
+            with pytest.raises(RuntimeError, match="could not track"):
+                execute()
+            assert damping_events == [True]
+            requests = [json.loads(line) for line in log.getvalue().splitlines()]
+            assert all(abs(s["target"][0] - start[0]) <= cfg.max_tracking_error
+                       for s in requests if s["event"] == "sample")
+            continue
+        execute()
+        assert not damping_events
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        approach, back = [e for e in events if e["event"] == "transition"]
+        bounds = [e for e in events if e["event"] == "motion_bounds"]
+        assert bounds[0]["phase"] == "pre_replay" and bounds[0]["max_velocity_rad_s"] == .15
+        assert bounds[-1]["phase"] == "return_home_ramp"
+        if not early:
+            trace_bounds = bounds[1]
+            assert trace_bounds["phase"] == "trace" and trace_bounds["max_velocity_rad_s"] == .2
+            np.testing.assert_allclose(trace_bounds["lower_rad"], first - .015)
+            np.testing.assert_allclose(trace_bounds["upper_rad"], np.minimum(first + .21, last + .015))
+        assert approach["start_rad"] == start.tolist()
+        assert approach["target_rad"] == first.tolist()
+        assert back["target_rad"] == home.tolist()
+        replay = [e for e in events if e["event"] == "sample" and e["phase"] == "replay"]
+        if early:
+            assert not replay
+            assert first[0] < back["start_rad"][0] < start[0]
+        else:
+            np.testing.assert_allclose(back["start_rad"], last)
+            assert replay[0]["target"] == first.tolist()
+            assert replay[-1]["target"] == last.tolist()
+        completed_ramps = [e for e in events if e["event"] == "ramp_target_sent"]
+        assert len(completed_ramps) == (1 if early else 2)
+        for event in completed_ramps:
+            assert 30.0 <= event["elapsed_s"] <= 30.07
+        assert all(e["pelvis_roll_rad"] == .01 and e["pelvis_pitch_rad"] == -.02
+                   for e in events if e["event"] == "sample")
+        assert events[-2]["event"] == "normal_release_complete"
+        assert events[-1]["early"] == early
+
+
+def test_transition_can_cross_joint_range_while_trace_keeps_frame_one_excursion():
+    import numpy as np
+    import pytest
+    from g1_replay_session import phase_bounds, validate_motion_limits, validate_path
+
+    cfg = SimpleNamespace(lower=[-2]*14, upper=[2]*14, max_displacement=4,
+                          max_velocity=.8, max_acceleration=2)
+    limits = {"target_duration_s": 30., "trace_displacement_rad": .05, "transition_velocity_rad_s": .1,
+              "transition_acceleration_rad_s2": .5}
+    start = np.zeros(14)
+    first = start.copy()
+    start[10], first[10] = 2, -2
+    points = np.array([first, first + .04])
+    validate_path(cfg, points, start, acquisition=start)
+    validate_motion_limits(cfg, limits, points)
+    low, high = phase_bounds(cfg, start, first, .1)
+    assert (low[10], high[10]) == (-2, 2)
+    assert (low[0], high[0]) == (-.1, .1)
+    with pytest.raises(ValueError, match="frame one"):
+        validate_motion_limits(cfg, limits, np.array([first, first + .051]))
+    with pytest.raises(ValueError, match="rates exceed"):
+        validate_motion_limits(cfg, dict(limits, transition_velocity_rad_s=.81), points)
+
+
+def test_pelvis_fault_records_original_guard_sample_and_preserves_other_faults():
+    import pytest
+    from g1_replay_session import PelvisTiltDiagnostics
+
+    class Base:
+        def _check_state(self, state):
+            if self.error:
+                raise self.error
+            return state.tick
+
+    class Arm(PelvisTiltDiagnostics, Base):
+        pass
+
+    arm = Arm()
+    arm.config = SimpleNamespace(max_tilt_rad=.05)
+    state = SimpleNamespace(tick=189, imu_state=SimpleNamespace(rpy=[-.031, .052, .4]))
+    arm.error = None
+    assert arm._check_state(state) == 189
+    for text in ("Pelvis tilt exceeds the reviewed live-gravity envelope", "Other SDK fault"):
+        arm.fault_context = None
+        arm.error = RuntimeError(text)
+        with pytest.raises(RuntimeError) as exc:
+            arm._check_state(state)
+        assert exc.value is arm.error
+        if text.startswith("Pelvis"):
+            assert arm.fault_context == {
+                "reason": "pelvis_tilt", "robot_tick": 189, "pelvis_roll_rad": -.031,
+                "pelvis_pitch_rad": .052, "limit_rad": .05,
+            }
+        else:
+            assert arm.fault_context is None
+
+
+def test_compact_feedback_owns_all_sdk_inputs_across_callbacks():
+    import copy
+    from g1_replay_session import HandoffTransport
+
+    message = SimpleNamespace(tick=17, mode_pr=0, mode_machine=5,
+                              motor_state=[SimpleNamespace(q=i, dq=2*i, tau_est=3*i) for i in range(35)],
+                              imu_state=SimpleNamespace(quaternion=[1., 0., 0., 0.], rpy=[.02, -.03, 0.]))
+    received = []
+    backend = SimpleNamespace(connect=lambda cfg, callback: callback(message))
+    HandoffTransport(backend, 29, compact_feedback=True).connect(None, received.append)
+    first, = received
+    message.motor_state[25].q = 77
+    message.imu_state.rpy[0] = 1
+    assert first.tick == 17 and first.mode_pr == 0 and first.mode_machine == 5
+    assert first.motor_state[25] == (25, 50, 75)
+    assert first.imu_state.rpy == (.02, -.03, 0.) and first.imu_state.quaternion == (1., 0., 0., 0.)
+    assert copy.deepcopy(first) is first

@@ -1,0 +1,74 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Unitree G1 EDU 29-joint hardware setup and test evidence",
+  "description": "One versioned record per physical robot setup. A review receipt carries its own operation scope.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "embodiment", "robot_serial", "firmware", "attachments", "support_and_stop", "home", "transport", "operating_mode", "damping", "arm_controller", "checks", "reviews"],
+  "properties": {
+    "version": {"const": 1},
+    "embodiment": {"const": "g1_29"},
+    "robot_serial": {"$ref": "#/definitions/text"},
+    "firmware": {"$ref": "#/definitions/text"},
+    "attachments": {"$ref": "#/definitions/text"},
+    "support_and_stop": {"$ref": "#/definitions/text"},
+    "home": {"$ref": "#/definitions/artifact", "description": "Measured 29-joint home-position record in radians. Verify serial, URDF and all joint names before using it."},
+    "transport": {
+      "type": "object", "additionalProperties": false,
+      "required": ["host", "interface", "domain_id", "feedback_topic", "arm_topic", "control_ownership"],
+      "properties": {
+        "host": {"$ref": "#/definitions/text"}, "interface": {"$ref": "#/definitions/text"}, "domain_id": {"type": "integer", "minimum": 0},
+        "feedback_topic": {"$ref": "#/definitions/text"}, "arm_topic": {"$ref": "#/definitions/text"}, "control_ownership": {"$ref": "#/definitions/text"}
+      }
+    },
+    "operating_mode": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "fsm_id", "fsm_submode", "topic", "max_age_s"],
+      "properties": {
+        "name": {"$ref": "#/definitions/text"}, "fsm_id": {"type": "integer"}, "fsm_submode": {"type": "integer"},
+        "topic": {"$ref": "#/definitions/text"}, "max_age_s": {"type": "number", "exclusiveMinimum": 0}
+      }
+    },
+    "damping": {
+      "type": "object", "additionalProperties": false,
+      "required": ["action", "expected_fsm_id", "readback", "executable_sha256"],
+      "properties": {
+        "action": {"$ref": "#/definitions/text"}, "expected_fsm_id": {"type": "integer"},
+        "readback": {"$ref": "#/definitions/text"}, "executable_sha256": {"$ref": "#/definitions/digest"}
+      }
+    },
+    "arm_controller": {
+      "type": "object", "additionalProperties": false,
+      "required": ["sdk_revision", "urdf_sha256", "weight_slot", "joint_order", "settings_receipt"],
+      "properties": {
+        "sdk_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "urdf_sha256": {"$ref": "#/definitions/digest"}, "weight_slot": {"type": "integer", "minimum": 0},
+        "joint_order": {"type": "array", "minItems": 14, "maxItems": 14, "uniqueItems": true, "items": {"$ref": "#/definitions/text"}},
+        "settings_receipt": {"$ref": "#/definitions/artifact", "description": "Exact scoped settings in arm_sdk (gains, gravity, travel, tracking, torque and timing) and replay_scope.normal_handoff (targets, tolerance, timeout and fade)."}
+      }
+    },
+    "checks": {
+      "type": "object", "additionalProperties": {"$ref": "#/definitions/check"},
+      "required": ["home_repeatability", "regular_mode_readback", "damping_response", "normal_handback", "uncommanded_waist", "publisher_loss"]
+    },
+    "reviews": {"type": "array", "items": {"$ref": "#/definitions/artifact"}, "uniqueItems": true}
+  },
+  "definitions": {
+    "text": {"type": "string", "minLength": 1},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "artifact": {
+      "type": "object", "additionalProperties": false, "required": ["path", "sha256"],
+      "properties": {"path": {"$ref": "#/definitions/text"}, "sha256": {"$ref": "#/definitions/digest"}}
+    },
+    "check": {
+      "type": "object", "additionalProperties": false, "required": ["status", "basis", "result", "evidence"],
+      "properties": {
+        "status": {"enum": ["pending", "observed", "passed", "failed", "inconclusive"]},
+        "basis": {"enum": ["read_only", "physical", "simulation", "operator_report", "unverified"]},
+        "result": {"$ref": "#/definitions/text"}, "evidence": {"type": "array", "items": {"$ref": "#/definitions/artifact"}}
+      },
+      "if": {"properties": {"status": {"enum": ["passed", "failed", "observed"]}}},
+      "then": {"properties": {"basis": {"not": {"const": "unverified"}}, "evidence": {"minItems": 1}}}
+    }
+  }
+}

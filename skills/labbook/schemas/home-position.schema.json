@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Measured robot home position",
+  "type": "object",
+  "required": ["kind", "version", "id", "embodiment", "robot_serial", "urdf_sha256", "captured_at", "source", "source_sha256", "joint_positions_rad"],
+  "properties": {
+    "kind": {"const": "home-position"},
+    "version": {"const": 1},
+    "id": {"type": "string", "minLength": 1},
+    "embodiment": {"type": "string", "minLength": 1},
+    "robot_serial": {"type": "string", "minLength": 1},
+    "urdf_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "captured_at": {"type": "string", "format": "date-time"},
+    "source": {"type": "string", "minLength": 1},
+    "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "joint_positions_rad": {"type": "object", "minProperties": 1, "propertyNames": {"minLength": 1}, "additionalProperties": {"type": "number"}}
+  }
+}

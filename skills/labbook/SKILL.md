@@ -67,6 +67,19 @@ final measured positions per trace segment. Verify reproduction on the
 original stepping schedule and use a separately identified source-time
 replay when comparing to hardware.
 
+## Record a shared home position
+
+Store each measured posture once in the private notebook under
+`home-positions/<embodiment>/<id>.json`. Use the [home-position schema](schemas/home-position.schema.json).
+Record every body joint by model name in radians, robot identity, model and feedback hashes,
+capture time, and how the angles were estimated. Save a new record for a new pose. For G1-29, run
+`scripts/record_g1_home.py` with Python using `--feedback`, its matching `--contract`,
+and a new `--output` path. It computes medians from a successful physical read-only capture.
+Both replay tools accept `--home-position FILE`. The G1 runner selects its 14 arm
+joints by name and binds the record hash to the handback scope. MuJoCo physics replay
+with transitions uses the trace joints’ home entries as its starting and return pose.
+A recorded home position is distinct from an individual run’s measured start state.
+
 ## Replay recorded joint poses in MuJoCo
 
 Use [the joint replay tool](scripts/replay_joint_positions.py) for a
@@ -220,3 +233,7 @@ A physical lab session may span multiple agent sessions. Merge their evidence at
 ## Human authority
 
 Agents may draft observations, hypotheses, analyses, and proposed findings. Consequential or reusable findings retain review status until explicitly reviewed/accepted by the researcher.
+
+## Reuse hardware setup across projects
+
+Use the [embodiment setup workflow](workflows/embodiment-setup.md) and the [G1-29 schema](schemas/embodiments/g1_29.schema.json) for serial-specific calibration, configuration, physical checks and scoped review receipts in the private notebook.

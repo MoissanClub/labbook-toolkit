@@ -13,10 +13,12 @@ import runpy
 import sys
 import xml.etree.ElementTree as ET
 
+from g1_replay_review import review_setup, save_review
+from home_position import load_home_position
 from replay_joint_positions import model_name
 from g1_replay_session import (
     HANDOFF, HOME_TIMEOUT, HOME_TOLERANCE, REGULAR_STANDING, EmergencyStop, EnglishAnnouncements,
-    HandoffTransport, keyboard, run, speech_program, validate_home, wait_regular,
+    HandoffTransport, PelvisTiltDiagnostics, keyboard, run, speech_program, validate_motion_limits, validate_path, wait_regular,
 )
 
 ARM_KEYS = tuple(
@@ -25,6 +27,7 @@ ARM_KEYS = tuple(
     for joint in ("ShoulderPitch", "ShoulderRoll", "ShoulderYaw", "Elbow", "WristRoll", "WristPitch", "WristYaw")
 )
 SDK_REVISION = "87e29c262105ed724c41a98b9c619346d3f985e5"
+TIMED_SDK_REVISION = "1ae0d349bb0632458c12dfb5a4ecb65810f24ad5"
 SDK_FILES = (
     "src/lerobot/robots/unitree_g1/g1_arm_sdk.py",
     "examples/unitree_g1/validate_arm_sdk.py",
@@ -227,8 +230,13 @@ def damping_action(contract, path):
 def execute(args):
     raw = args.plan.read_bytes()
     plan = json.loads(raw)
-    times, initial, positions = check_plan(plan, args.label, args.urdf)
-    sdk = verify_checkout(args.sdk_checkout, SDK_REVISION, SDK_FILES)
+    times, _, positions = check_plan(plan, args.label, args.urdf)
+    revision = SDK_REVISION
+    if args.stage in ("static", "replay") and args.mode != "template":
+        candidate = json.loads(args.contract.read_bytes()).get("replay_scope", {}).get("sdk_revision")
+        if candidate == TIMED_SDK_REVISION:
+            revision = candidate
+    sdk = verify_checkout(args.sdk_checkout, revision, SDK_FILES)
     sys.path.insert(0, str(sdk / "src"))
     import numpy as np
     from lerobot.robots.unitree_g1 import g1_arm_sdk
@@ -238,11 +246,35 @@ def execute(args):
     if tuple(g1_arm_sdk.ARM_KEYS) != ARM_KEYS:
         raise ValueError("The reviewed Arm SDK joint order does not match this tool.")
     validation = runpy.run_path(str(sdk / SDK_FILES[1]))
-    scope = {"stage": args.stage, "label": args.label, "stretch": args.stretch, "sdk_revision": SDK_REVISION,
-             "normal_handoff": HANDOFF}
+    handoff = HANDOFF
+    reference = None
+    if args.home_position:
+        reference, home_sha = load_home_position(args.home_position)
+        body_names = {model_name(f"{joint.name}.q") for joint in g1_arm_sdk.G1_29_JointIndex}
+        if (reference["embodiment"] != "g1_29" or reference["urdf_sha256"] != digest(args.urdf.read_bytes())
+                or set(reference["joint_positions_rad"]) != body_names):
+            raise ValueError("Home position must match the G1-29 model, URDF and all 29 body joints.")
+        handoff = dict(HANDOFF, home_position_sha256=home_sha, home_position_id=reference["id"],
+                       home_target_rad=[reference["joint_positions_rad"][model_name(k)] for k in ARM_KEYS])
+    home = np.asarray(handoff["home_target_rad"])
+    scope = {"stage": args.stage, "label": args.label, "stretch": args.stretch, "sdk_revision": revision,
+             "normal_handoff": handoff}
+    if args.stage != "hold":
+        scope["transitions"] = {"start": "live_acquisition", "first_target": "first_trace_sample",
+                                "return": "bounded_ramp_to_home_then_settle",
+                                "travel": "endpoint_ranges_with_tracking_margin", "trace_origin": "first_trace_sample",
+                                "clock": "elapsed_with_feedback"}
     if args.mode == "template":
         draft = validation["contract_template"](args.urdf)
+        if reference:
+            draft["robot_serial"] = reference["robot_serial"]
         draft["arm_sdk"].update(release_timeout_s=HOME_TIMEOUT, release_tolerance=HOME_TOLERANCE, release_blend_s=2.0)
+        if args.stage != "hold":
+            arm = draft["arm_sdk"]
+            draft["motion_limits"] = {"target_duration_s": 30.0, "trace_displacement_rad": arm["max_displacement"],
+                                      "transition_velocity_rad_s": arm["max_velocity"],
+                                      "transition_acceleration_rad_s2": arm["max_acceleration"]}
+            arm["max_displacement"] = max(hi - lo for hi, lo in zip(arm["upper"], arm["lower"], strict=True))
         draft.update(replay_scope=scope, replay_plan_sha256=digest(raw),
                      emergency_damping={"reviewed": False, "sha256": ""})
         with args.output.open("x") as stream:
@@ -252,32 +284,44 @@ def execute(args):
     contract_raw = args.contract.read_bytes()
     contract = json.loads(contract_raw)
     simulated = args.mode == "rehearse"
-    if not simulated and contract.get("reviewed") is not True:
+    reviewing = args.mode == "review"
+    if not simulated and not reviewing and contract.get("reviewed") is not True:
         raise ValueError("Hardware contract is still a draft; operator review is pending.")
     if contract.get("replay_plan_sha256") != digest(raw):
         raise ValueError("The reviewed hardware contract must identify this exact plan by SHA-256.")
     if contract.get("urdf_sha256") != digest(args.urdf.read_bytes()):
         raise ValueError("The reviewed contract must identify this exact URDF by SHA-256.")
+    if reference and contract.get("robot_serial") != reference["robot_serial"]:
+        raise ValueError("Home position and contract identify different robots.")
     if contract.get("replay_scope") != scope:
-        raise ValueError("Contract must match the stage, segment, stretch, SDK revision and zero-home handoff.")
+        raise ValueError("Contract must match the stage, segment, stretch, SDK revision and selected handoff home.")
     if args.mode != "check" and (args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir()):
         raise ValueError("Choose a new output filename inside an existing directory.")
-    damp = (lambda: print("Simulation Damping event")) if simulated else damping_action(
-        contract, args.damping_command.resolve(strict=True))
-    cfg = validation["validate_contract"](contract, args.urdf, not simulated, phase="hold" if args.stage == "hold" else None)
+    if reviewing:
+        if contract.get("reviewed") is not False:
+            raise ValueError("Review expects an unapproved setup draft.")
+        if contract["emergency_damping"]["sha256"] != digest(args.damping_command.read_bytes()):
+            raise ValueError("Damping executable differs from the setup draft.")
+    elif not simulated:
+        damp = damping_action(contract, args.damping_command.resolve(strict=True))
+    else:
+        damp = lambda: print("Simulation Damping event")
+    cfg = validation["validate_contract"](contract, args.urdf, not (simulated or reviewing), phase="hold" if args.stage == "hold" else None)
     if (cfg.release_timeout_s, cfg.release_tolerance, cfg.release_blend_s) != (HOME_TIMEOUT, HOME_TOLERANCE, 2.0):
-        raise ValueError("Contract release settings differ from the Unitree zero-home handoff.")
+        raise ValueError("Contract release settings differ from the handoff schedule.")
     if simulated and cfg.expected_mode_machine is None:
         cfg.expected_mode_machine = 0
     if args.stage != "replay":
         times, positions = times[:1], positions[:1]
     times = np.asarray(times) * args.stretch
     points = np.asarray(positions)
-    initial = np.asarray(initial)
     if not np.isfinite(times).all() or (args.stage != "hold" and (np.any(points < cfg.lower) or np.any(points > cfg.upper))):
         raise ValueError("Replay exceeds reviewed timing or joint limits.")
+    validate_path(cfg, home if args.stage == "hold" else points, home)
+    motion_limits = None
     if args.stage != "hold":
-        validate_home(cfg, initial, points)
+        motion_limits = contract["motion_limits"]
+        validate_motion_limits(cfg, motion_limits, points)
     if args.stage == "replay":
         dt = np.diff(times)
         velocity = np.diff(points, axis=0) / dt[:, None]
@@ -290,6 +334,16 @@ def execute(args):
     voice = speech_program()
     if not voice:
         raise ValueError("Hardware replay requires an English speech backend (say, espeak-ng, espeak, or spd-say).")
+    if reviewing:
+        try:
+            review_setup(contract, args.damping_command.resolve(strict=True), ARM_KEYS)
+        except (KeyboardInterrupt, EOFError):
+            raise ValueError("Review cancelled. No approval saved.") from None
+        damping_action(contract, args.damping_command.resolve(strict=True))
+        validation["validate_contract"](contract, args.urdf, True, phase=args.stage)
+        save_review(args.output, contract)
+        print(f"Saved {args.stage} setup approved by {contract['reviewer']}.")
+        return
     if args.mode == "check":
         print(f"Offline contract and plan checks passed for {args.stage}. Live readiness pending.")
         return
@@ -305,8 +359,24 @@ def execute(args):
             "backend": "simulation" if simulated else "hardware",
             "damping_command_sha256": None if simulated else contract["emergency_damping"]["sha256"],
         }) + "\n")
-        transport = validation["SimulationTransport"](args.urdf) if simulated else g1_arm_sdk.ArmSDKTransport()
-        robot = g1_arm_sdk.G1ArmSDK(cfg, transport=HandoffTransport(transport, g1_arm_sdk.WEIGHT_SLOT))
+        if simulated and reference:
+            # Seed before the first feedback sample and before the simulated stock
+            # controller records its initial holding target.
+            class StandingSimulation(validation["SimulationTransport"]):
+                def _run(self, callback):
+                    self.sim.reset(self.sim.scatter_arm(home))
+                    super()._run(callback)
+
+            transport = StandingSimulation(args.urdf)
+        elif simulated:
+            transport = validation["SimulationTransport"](args.urdf)
+        else:
+            transport = g1_arm_sdk.ArmSDKTransport()
+        class ReplayArmSDK(PelvisTiltDiagnostics, g1_arm_sdk.G1ArmSDK):
+            """Run the pinned SDK guards and preserve the IMU sample on a tilt fault."""
+
+        transport = HandoffTransport(transport, g1_arm_sdk.WEIGHT_SLOT, compact_feedback=revision == TIMED_SDK_REVISION)
+        robot = ReplayArmSDK(cfg, transport=transport)
         if simulated:
             mode_reader = nullcontext(lambda: REGULAR_STANDING)
         else:
@@ -314,8 +384,8 @@ def execute(args):
 
             mode_reader = sport_mode_reader(cfg)
         with mode_reader as read_mode:
-            run(robot, cfg, ARM_KEYS, times, points, initial, poll, log, damp, announce,
-                args.stretch, args.stage, read_mode=read_mode)
+            run(robot, cfg, ARM_KEYS, times, points, poll, log, damp, announce,
+                args.stretch, args.stage, read_mode=read_mode, home=home, motion_limits=motion_limits)
 
 
 def check_mode(args):
@@ -345,20 +415,21 @@ def main():
     probe = modes.add_parser("check-mode", help="Validate live Regular-mode telemetry without acquiring the arms")
     probe.add_argument("--network-interface", required=True)
     probe.add_argument("--domain-id", type=int, default=0)
-    for name in ("prepare", "template", "check", "rehearse", "execute"):
+    for name in ("prepare", "template", "review", "check", "rehearse", "execute"):
         mode = modes.add_parser(name)
         mode.add_argument("--label", required=True, help="Exact segment label")
         mode.add_argument("--urdf", type=Path, required=True)
         if name != "check":
             mode.add_argument("--output", type=Path, required=True, help="A new output file")
         if name != "prepare":
+            mode.add_argument("--home-position", type=Path, help="Shared labbook home-position JSON")
             mode.add_argument("--plan", type=Path, required=True)
             mode.add_argument("--sdk-checkout", type=Path, required=True)
             mode.add_argument("--stage", choices=("hold", "static", "replay"), required=True)
             mode.add_argument("--stretch", type=float, default=5.0, help="Duration multiplier (default 5; fastest 1)")
-        if name in ("check", "rehearse", "execute"):
+        if name in ("review", "check", "rehearse", "execute"):
             mode.add_argument("--contract", type=Path, required=True)
-        if name in ("check", "execute"):
+        if name in ("review", "check", "execute"):
             mode.add_argument("--damping-command", type=Path, required=True)
     modes.choices["prepare"].add_argument("--trace", type=Path, required=True)
     command = modes.choices["execute"]
