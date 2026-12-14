@@ -65,3 +65,43 @@ def test_new_csv_does_not_inherit_another_plans_review(tmp_path):
     next_plan, next_draft, entry = cli.source_setup(renamed, config, tmp_path, tmp_path)
     assert cli.sha(next_plan) != first_sha and not entry
     assert cli.document(next_draft)['replay_plan_sha256'] == cli.sha(next_plan)
+
+
+def test_batch_stops_before_motion_on_missing_rehearsal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    cfg = tmp_path/'config.json'
+    cli.write_json(cfg, {'workspace':'.','output':'.','setups':[]})
+    traces = [Path('first.csv'),Path('second.csv')]
+    args = SimpleNamespace(traces=traces, config=cfg, all=False, remaining=False,
+                           backend='physical', enable_motion=True)
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+    calls=[]
+    def first_pass(request, *, verify_only=False, host_lock_held=False):
+        calls.append((request.trace, verify_only))
+        if request.trace == traces[1]:
+            raise ValueError('not rehearsed')
+    monkeypatch.setattr(cli, 'run', first_pass)
+    with pytest.raises(ValueError, match='not rehearsed'):
+        cli.run_selected(args)
+    assert calls == [(traces[0],True),(traces[1],True)]
+
+
+def test_batch_preserves_order_and_stops_on_fault(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    cfg=tmp_path/'config.json'
+    cli.write_json(cfg,{'workspace':'.','output':'.','setups':[]})
+    paths=[Path(n) for n in ('a.csv','b.csv','c.csv')]
+    args=SimpleNamespace(traces=paths,config=cfg,all=False,remaining=False,
+                         backend='physical',enable_motion=True)
+    monkeypatch.setattr(sys.stdin,'isatty',lambda:True)
+    calls=[]
+    def replay(request, *, verify_only=False, host_lock_held=False):
+        if not verify_only:
+            assert host_lock_held
+            calls.append(request.trace)
+            if request.trace==paths[1]:
+                raise RuntimeError('guard stop')
+    monkeypatch.setattr(cli,'run',replay)
+    with pytest.raises(RuntimeError,match='guard stop'):
+        cli.run_selected(args)
+    assert calls==paths[:2]

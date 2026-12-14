@@ -1,6 +1,7 @@
 """Resolve a G1 trace by content and use the existing single-segment replay engine."""
 import argparse
 from contextlib import ExitStack, nullcontext
+from copy import deepcopy
 from datetime import date
 import fcntl
 import gzip
@@ -184,7 +185,7 @@ def persist(log, directory):
     return dest
 
 
-def run(args):
+def run(args, *, verify_only=False, host_lock_held=False):
     launcher_sha = sha(Path(__file__))
     config_path = args.config.resolve(strict=True)
     config = document(config_path)
@@ -245,6 +246,8 @@ def run(args):
     archive_root = root / config['archive_root']/(date.today().isoformat()+'-g1-29-trace-replay')/plan_hash
     if args.backend == 'physical':
         verify_rehearsal(entry, cache, root, draft, plan_hash, duration)
+        if verify_only:
+            return (setup, receipt, params, config, root) if not receipt.exists() else None
         if (args.review or args.enable_motion) and not receipt.exists():
             print('This plan needs its first on-site setup review.', flush=True)
             runner.execute(SimpleNamespace(**params, mode='review', output=receipt))
@@ -262,10 +265,11 @@ def run(args):
     tag = 'sim' if args.backend == 'simulation' else 'hardware'
     log = output_dir / f'{plan_hash}.{tag}.{time.time_ns()}.jsonl'
     with ExitStack() as resources:
-        lock = resources.enter_context((output_dir / 'november-series.lock').open('a'))
         try:
-            access = fcntl.LOCK_SH if args.backend == 'simulation' else fcntl.LOCK_EX
-            fcntl.flock(lock, access | fcntl.LOCK_NB)
+            if not host_lock_held:
+                lock = resources.enter_context((output_dir / 'november-series.lock').open('a'))
+                access = fcntl.LOCK_SH if args.backend == 'simulation' else fcntl.LOCK_EX
+                fcntl.flock(lock, access | fcntl.LOCK_NB)
             setup_lock = resources.enter_context((cache / 'replay.lock').open('a'))
             fcntl.flock(setup_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -326,6 +330,108 @@ def run(args):
             print(f'Physical replay completed with {count} whole-body samples and normal release.', flush=True)
 
 
+def review_matching_setups(pending):
+    """One explicit on-site review can cover listed plans with identical hardware settings."""
+    if len(pending) < 2:
+        return
+    common = []
+    for setup, _, _, _, _ in pending:
+        settings = deepcopy(setup)
+        del settings['replay_plan_sha256'], settings['replay_scope']['label'], settings['replay_scope']['stretch']
+        del settings['motion_limits']['trace_displacement_rad']
+        common.append(settings)
+    if any(settings != common[0] for settings in common[1:]):
+        return  # Different hardware setups go through their own normal reviews.
+    setup, _, params, _, _ = max(pending, key=lambda item: item[0]['motion_limits']['trace_displacement_rad'])
+    print('One on-site review covers these exact plans with the shared gantry setup:', flush=True)
+    members = {}
+    for doc, _, item, _, _ in pending:
+        label = item['label']
+        plan = document(item['plan'])
+        plan_sha = doc['replay_plan_sha256']
+        limit = doc['motion_limits']['trace_displacement_rad']
+        inset = plan['provenance'].get('elbow_target_inset')
+        detail = f", {inset['joint']} target cap {inset['maximum_target_rad']} rad" if inset else ''
+        print(f"  {label} · stretch {item['stretch']:g} · excursion {limit:g} rad{detail} · plan {plan_sha}", flush=True)
+        members[plan_sha] = sha(item['contract'])
+    signed = deepcopy(setup)
+    runner.review_setup(signed, params['damping_command'], runner.ARM_KEYS)
+    decisions = {key: value for key, value in signed.items() if value != setup[key]}
+    for doc, receipt, item, config, root in pending:
+        approved = dict(doc, **decisions, reviewed_together=members)
+        with tempfile.TemporaryDirectory(dir=receipt.parent) as tmp:
+            candidate = Path(tmp) / 'approved.json'
+            write_json(candidate, approved)
+            runner.execute(SimpleNamespace(**dict(item, contract=candidate), mode='check'))
+        runner.save_review(receipt, approved)
+        archive(root / config['notebook'], 'g1_29', receipt)
+
+
+def previous_completion(entry, config, root):
+    plan_hash = entry['plan_sha256']
+    plan = document(root / entry['plan'])
+    rows, = plan['segments'].values()
+    duration = rows[-1]['time_s']
+    if entry.get('completed_log'):
+        verify_log(root / entry['completed_log'], plan_hash, entry['approved_sha256'], duration, 'hardware')
+        return True
+    archive_root = root / config['archive_root']
+    for result in sorted(archive_root.glob(f'*-g1-29-trace-replay/{plan_hash}/*.hardware.*.completion.json'), reverse=True):
+        evidence = document(result.with_suffix('').with_suffix('.evidence.json'))
+        if evidence['draft_sha256'] != entry['draft_sha256']:
+            continue
+        verify_log(result.parent / evidence['archive'], plan_hash,
+                   evidence['effective_contract_sha256'], duration, 'hardware')
+        return True
+    return False
+
+
+def run_selected(args):
+    config_path = args.config.resolve(strict=True)
+    config = document(config_path)
+    root = (config_path.parent / config['workspace']).resolve()
+    paths = list(args.traces)
+    if args.all or args.remaining:
+        if paths:
+            raise ValueError('Choose explicit paths or a configured series.')
+        for entry in config['setups']:
+            path = root / entry['source']
+            if sha(path) != entry['source_sha256']:
+                raise ValueError(f'Configured source has changed: {path}')
+            if args.remaining and previous_completion(entry, config, root):
+                print(f'{path.name}: verified prior physical completion, skipping.', flush=True)
+            else:
+                paths.append(path)
+        if not paths:
+            print('All configured gestures have a verified physical completion.', flush=True)
+            return
+    if not paths:
+        raise ValueError('Supply a trace path or select --all.')
+    batch = len(paths) > 1
+    moving = args.backend == 'physical' and args.enable_motion
+    if moving and not sys.stdin.isatty():
+        raise ValueError('Physical motion requires the operator at an interactive PC2 terminal.')
+    with ExitStack() as resources:
+        hold_lock = batch and moving
+        if hold_lock:
+            lock = resources.enter_context((root / config['output'] / 'november-series.lock').open('a'))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError('Another replay is using PC2. Wait for its release.') from None
+            print('Checking the full rehearsal for every selected path before the first motion.', flush=True)
+            pending = []
+            for path in paths:
+                item = run(SimpleNamespace(**vars(args), trace=path), verify_only=True)
+                if item is not None:
+                    pending.append(item)
+            review_matching_setups(pending)
+        for index, path in enumerate(paths, 1):
+            if batch:
+                print(f'[{index}/{len(paths)}] {path.name}', flush=True)
+            run(SimpleNamespace(**vars(args), trace=path), host_lock_held=hold_lock)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='backend', required=True)
@@ -334,7 +440,12 @@ def main():
         formats = 'Combined trace CSV or single-segment trajectory plan JSON'
         if name == 'simulation':
             formats += ', or a measured JSONL(.gz) capture'
-        p.add_argument('trace', type=Path, help=formats)
+        p.add_argument('traces', nargs='*', metavar='TRACE', type=Path, help=formats)
+        selection = p.add_mutually_exclusive_group()
+        selection.add_argument('--all', action='store_true', help='Replay every configured trace in registry order')
+        p.set_defaults(remaining=False)
+        if name == 'physical':
+            selection.add_argument('--remaining', action='store_true', help='Replay traces without a verified physical completion')
         p.add_argument('--config', type=Path, default=os.environ.get('G1_REPLAY_CONFIG', DEFAULT_CONFIG))
         options = p.add_mutually_exclusive_group()
         options.add_argument('--check', action='store_true', help='Resolve and check without running motion')
@@ -342,10 +453,10 @@ def main():
             options.add_argument('--viewer', action='store_true', help='Show a measured JSONL(.gz) capture in MuJoCo')
         if name == 'physical':
             options.add_argument('--review', action='store_true', help='Review this setup without starting motion')
-            options.add_argument('--enable-motion', action='store_true', help='Run one operator-controlled physical replay')
+            options.add_argument('--enable-motion', action='store_true', help='Start operator-controlled physical replay')
     args = parser.parse_args()
     try:
-        run(args)
+        run_selected(args)
     except (ValueError, RuntimeError, OSError, KeyError, StopIteration, EOFError, KeyboardInterrupt, subprocess.CalledProcessError, runner.EmergencyStop) as error:
         raise SystemExit(f'Replay stopped: {error}') from None
 

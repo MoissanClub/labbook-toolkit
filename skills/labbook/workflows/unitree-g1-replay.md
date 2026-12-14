@@ -199,3 +199,11 @@ For a measured hardware or simulation capture, the same simulation entry point
 accepts a JSONL or compressed JSONL. It reconstructs the saved poses with the
 configured MuJoCo renderer. Append `--viewer` to display them. Physical replay
 accepts trajectory plans and published-observation CSVs.
+
+Both entry points accept several paths in the supplied order, or `--all` for every registered source in configuration order. For physical replay, `--remaining` verifies the hardware archives and skips plans that already completed. Batch mode verifies every requested rehearsal before starting any physical motion. New plans with the same hardware setup can be reviewed together. Each gesture keeps its own acquisition, playback, return and release checkpoints. A fault, early finish or failed archive check ends the batch.
+
+```sh
+bash replay-simulation.sh --all
+bash replay-physical.sh --all --enable-motion
+bash replay-physical.sh --remaining --enable-motion
+```
