@@ -106,7 +106,7 @@ def source_setup(trace, config, root, work):
     return plan, draft, {}
 
 
-def verify_log(path, plan_digest, contract_digest, duration):
+def verify_log(path, plan_digest, contract_digest, duration, backend="simulation"):
     """Check the actual saved run, including same-tick body fields and the release outcome."""
     opener = gzip.open if path.suffix == '.gz' else open
     count = 0
@@ -114,15 +114,15 @@ def verify_log(path, plan_digest, contract_digest, duration):
     last_source = None
     with opener(path, 'rt') as stream:
         header = json.loads(next(stream))
-        if (header['backend'] != 'simulation' or header['plan_sha256'] != plan_digest
+        if (header['backend'] != backend or header['plan_sha256'] != plan_digest
                 or header['contract_sha256'] != contract_digest or len(header['body_joint_order']) != 29):
-            raise ValueError('Simulation header does not match this plan and setup.')
+            raise ValueError(f'{backend} log header does not match the plan and setup.')
         last = header
         for line in stream:
             last = json.loads(line)
             if last['event'] == 'sample':
                 if any(len(last[k]) != 29 for k in ('body_measured_rad', 'body_measured_velocity_rad_s', 'body_estimated_torque_nm')):
-                    raise ValueError('Incomplete 29-joint simulation sample.')
+                    raise ValueError(f'Incomplete 29-joint {backend} sample.')
                 count += 1
                 if last['phase'] == 'replay':
                     last_source = last['trace_time_s']
@@ -130,7 +130,7 @@ def verify_log(path, plan_digest, contract_digest, duration):
                 release = last.get('final_weight') == 0
     if (not count or last_source is None or not math.isclose(last_source, duration, abs_tol=1e-9, rel_tol=0)
             or not release or last['event'] != 'complete' or last['early']):
-        raise ValueError('Rehearsal stopped before full playback and normal release.')
+        raise ValueError(f'{backend} replay ended before full playback and normal release.')
     return count
 
 
@@ -185,6 +185,7 @@ def persist(log, directory):
 
 
 def run(args):
+    launcher_sha = sha(Path(__file__))
     config_path = args.config.resolve(strict=True)
     config = document(config_path)
     root = (config_path.parent/config['workspace']).resolve()
@@ -291,6 +292,7 @@ def run(args):
                               input_sha256=input_sha, plan_sha256=plan_hash, draft_sha256=sha(draft),
                               effective_contract_sha256=sha(params['contract']), plan_file='plan.json',
                               home_sha256=sha(params['home_position']), runner_sha256=config['runner_sha256'],
+                              launcher_sha256=launcher_sha, sdk_revision=scope['sdk_revision'],
                               archive=archive_path.name, raw_sha256=sha(log))
                 for name, path in [('plan.json', plan), ('draft.json', draft),
                                    (f"contract.{record['effective_contract_sha256']}.json", params['contract'])]:
@@ -310,14 +312,18 @@ def run(args):
                     record['source_file'] = source.name
                 write_json(archive_root / (log.stem + '.evidence.json'), record)
                 print(f'Saved {archive_path}', flush=True)
+        count = verify_log(archive_path, plan_hash, sha(params['contract']), duration, args.backend)
         if args.backend == 'simulation':
-            count = verify_log(archive_path, plan_hash, sha(params['contract']), duration)
             summary = dict(passed=True, plan_sha256=plan_hash, draft_sha256=sha(draft),
                            archive=archive_path.name, samples=count, last_source_s=duration, normal_release=True,
                            simulation_domain_id=setup['arm_sdk']['domain_id'], simulation_contract_sha256=sha(params['contract']))
             write_json(archive_root / (log.stem + '.rehearsal.json'), summary)
             write_json(cache / 'rehearsal.json', dict(summary, archive=str(archive_path)))
             print(f'Full rehearsal passed with {count} whole-body samples.', flush=True)
+        else:
+            write_json(archive_root / (log.stem + '.completion.json'),
+                       dict(samples=count, plan_sha256=plan_hash, last_source_s=duration, normal_release=True))
+            print(f'Physical replay completed with {count} whole-body samples and normal release.', flush=True)
 
 
 def main():
