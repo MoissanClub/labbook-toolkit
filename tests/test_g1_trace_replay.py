@@ -119,3 +119,90 @@ def test_review_cannot_inherit_a_different_speed_limit():
     signed['arm_sdk']['max_velocity']=0.2
     with pytest.raises(ValueError, match='arm_sdk'):
         cli.verify_review_settings(draft,signed)
+
+
+def test_rate_review_matches_nonuniform_clock_and_describes_palm_motion(tmp_path):
+    from g1_replay_rates import peak_rates
+    urdf = tmp_path / 'g1.urdf'
+    urdf.write_text('''<robot name="test">
+        <joint name="left_elbow_joint" type="revolute"><parent link="torso_link"/>
+        <child link="forearm"/><axis xyz="0 1 0"/></joint>
+        <joint name="palm" type="fixed"><parent link="forearm"/><child link="left_hand_palm_link"/>
+        <origin xyz="1 0 0"/></joint></robot>''')
+    limits = dict(max_velocity=0.1, max_acceleration=0.5)
+    speed, accel = peak_rates([0, .5, 2], [[0], [.25], [.25]], ['kLeftElbow.q'], urdf, 2, limits)
+    assert (speed['value'], speed['playback_s'], speed['source_s']) == (.25, .5, .25)
+    assert (accel['value'], accel['playback_s']) == (.25, 0)
+    assert 'down' in speed['motion'] and 'torso' in speed['motion']
+
+
+@pytest.mark.parametrize('response', ['yes', '', 'noninteractive'])
+def test_rate_decision_publishes_only_explicit_acceptance(tmp_path, monkeypatch, response):
+    from types import SimpleNamespace
+    from test_replay_unitree_g1 import write_combined_trace, write_urdf
+    trace, urdf, template = (tmp_path / name for name in ('trace.csv', 'g1.urdf', 'setup.json'))
+    write_combined_trace(trace)
+    write_urdf(urdf)
+    baseline = dict(reviewed=False, emergency_damping={'reviewed': False}, replay_scope={'stretch': 2},
+                    arm_sdk={'max_velocity': .08, 'max_acceleration': .5, 'max_measured_velocity': .5})
+    cli.write_json(template, baseline)
+    cfg = dict(output='out', template=template.name, urdf=urdf.name, setups=[])
+    args = SimpleNamespace(stretch=1, review_rates=tmp_path / 'decision')
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: response != 'noninteractive')
+    monkeypatch.setattr('builtins.input', lambda _: response)
+    if response != 'yes':
+        with pytest.raises(ValueError, match='cancelled|interactive terminal'):
+            cli.review_rates([trace], cfg, tmp_path, args)
+        assert not args.review_rates.exists()
+        return
+    cli.review_rates([trace], cfg, tmp_path, args)
+    (entry,) = cli.document(args.review_rates / 'replay.json')['setups']
+    assert entry['rate_review']['decision'] == 'accepted'
+    draft = cli.document(tmp_path / entry['draft'])
+    assert draft['reviewed'] is False and draft['replay_scope']['stretch'] == 1
+    for peak in entry['rate_review']['peaks']:
+        assert draft['arm_sdk'][peak['field']] == cli.math.nextafter(abs(peak['value']), cli.math.inf)
+    assert draft['arm_sdk']['max_measured_velocity'] == .5
+    assert cli.document(template) == baseline and 'completed_log' not in entry
+
+
+def test_batch_reviews_per_gesture_limits_together_but_separates_payloads(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    pending = []
+    for i, payload in enumerate(['hands', 'hands', 'other']):
+        label = f'gesture-{i}'
+        plan = tmp_path / (label + '.json')
+        cli.write_json(plan, dict(provenance={}, label=label))
+        setup = dict(replay_plan_sha256=cli.sha(plan), robot_serial='serial', firmware='fw', urdf_sha256='urdf',
+                     payload_and_tool_model=payload, mode_and_manufacturer_procedure='Regular',
+                     support_and_stop_procedure='gantry', emergency_damping={'reviewed': False, 'sha256': 'd'},
+                     replay_scope={'label': label, 'stretch': i + 8}, operator_notes=f'note {i}',
+                     arm_sdk={'max_velocity': .10 + i / 100, 'max_acceleration': .50 + i / 10},
+                     motion_limits={'trace_displacement_rad': 1.7 + i / 10}, reviewed=False)
+        draft = tmp_path / (label + '.draft.json')
+        cli.write_json(draft, setup)
+        params = dict(label=label, stretch=i + 8, plan=plan, contract=draft, damping_command=tmp_path / 'damp')
+        pending.append((setup, tmp_path / (label + '.approved.json'), params, {'notebook': '.'}, tmp_path))
+
+    presented = []
+    def review(doc, *_):
+        presented.append(deepcopy(doc))
+        doc['reviewed'] = True
+        doc['emergency_damping']['reviewed'] = True
+
+    checked = []
+    monkeypatch.setattr(cli.runner, 'review_setup', review)
+    monkeypatch.setattr(cli.runner, 'execute', lambda args: checked.append(cli.document(args.contract)))
+    monkeypatch.setattr(cli, 'archive', lambda *args: None)
+    cli.review_matching_setups([*pending, pending[0]])
+    assert len(presented) == 1 and len(checked) == 2
+    for i, (draft, receipt, _, _, _) in enumerate(pending[:2]):
+        assert draft['operator_notes'] in presented[0]['operator_notes']
+        assert draft['replay_scope']['label'] in presented[0]['operator_notes']
+        assert f"{draft['arm_sdk']['max_acceleration']:.9g} rad/s²" in presented[0]['operator_notes']
+        saved = cli.document(receipt)
+        assert saved == checked[i] and len(saved['reviewed_together']) == 2
+        for k in ('arm_sdk', 'motion_limits', 'replay_scope', 'operator_notes'):
+            assert saved[k] == draft[k]
+    assert not pending[2][1].exists()

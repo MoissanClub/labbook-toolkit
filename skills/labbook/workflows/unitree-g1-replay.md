@@ -200,13 +200,28 @@ accepts a JSONL or compressed JSONL. It reconstructs the saved poses with the
 configured MuJoCo renderer. Append `--viewer` to display them. Physical replay
 accepts trajectory plans and published-observation CSVs.
 
-Both entry points accept several paths in the supplied order, or `--all` for every registered source in configuration order. For physical replay, `--remaining` verifies the hardware archives and skips plans that already completed. Batch mode verifies every requested rehearsal before starting any physical motion. New plans with the same hardware setup can be reviewed together. Each gesture keeps its own acquisition, playback, return and release checkpoints. A fault, early finish or failed archive check ends the batch.
+Both entry points accept several paths in the supplied order, or `--all` for every registered source in configuration order. Both launchers use verified physical completions to resolve `--remaining`. Batch mode verifies every requested rehearsal before starting any physical motion. Both batch motion and offline batch review (`--all --review` or `--remaining --review`) present one setup questionnaire per group of matching hardware settings. Each listed gesture shows its own stretch, command speed, acceleration, excursion and operator notes. Each approval binds that plan to its exact draft. An existing receipt for that setup is reused on later runs. For two or more ordered trace inputs the runner acquires arm authority once. Once a gesture settles at its endpoint, the runner announces and starts a bounded ramp from the measured pose directly to the next trace’s first frame. At that settled pose, Enter starts the next gesture. The last gesture returns to standing home and releases to stock. C while active returns home early, and S follows the emergency Damping path. One trace retains its single-acquisition and return workflow.
+
+Rehearse the same ordered inputs in MuJoCo before hardware. The sequence receipt binds the order, source plans, per-gesture limits, home and runner versions. Use the same compatible hardware setup across the selection. Each active segment uses its own reviewed rates and bounds. Trace names, file counts and common starting poses are not prerequisites. The sequence archive contains the inputs and one continuous 29-joint JSONL recording with per-sample segment labels and indices, including every inter-trace ramp. A controlled early exit credits settled, completed members only after normal release. A fault retains its evidence and stops the series.
 
 ```sh
 bash replay-simulation.sh --all
 bash replay-physical.sh --all --enable-motion
+bash replay-simulation.sh --remaining
 bash replay-physical.sh --remaining --enable-motion
 ```
+
+### Review planned joint rates
+
+Preview the proposed timing from the terminal. For each gesture the preview shows both signed peaks, the existing absolute limits, the excess, the arm joint, and the playback and source times. Velocity uses the interval midpoint. Acceleration uses the sample boundary and includes starts and stops. The motion description uses joint angle changes and, when the model provides the palm chain, its motion relative to the torso. These are planned quantities.
+
+```sh
+bash replay-physical.sh --all --stretch 8 --check
+bash replay-physical.sh --all --stretch 8 --review-rates ./rate-review
+bash replay-simulation.sh --config ./rate-review/replay.json --all
+```
+
+The second command shows the peaks before requesting confirmation for each gesture that exceeds a limit. Enter declines. An accepted selection saves a separate configuration with the exact plan, stretch, previous limits, operator decision and unsigned setup. Choose a new directory inside the notebook session to preserve the decision. For a single gesture replace `--all` with its trace path. Hardware replay uses the resulting configuration after the matching rehearsal and setup review. The ordinary physical runner enforces its live guards.
 
 ### Onboard voice prompts
 

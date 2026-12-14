@@ -1,0 +1,120 @@
+import gzip
+import hashlib
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+from threading import RLock
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/labbook/scripts'))
+import g1_replay_sequence as series
+
+
+@pytest.mark.parametrize('action', ['continue', 'complete', 'stop'])
+def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
+    clock = [0.0]
+    def advance(dt):
+        clock[0] += dt
+    monkeypatch.setattr(series.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(series.time, 'sleep', advance)
+    keys = series.runner.ARM_KEYS
+    home = np.full(14, .3)
+    cfg = SimpleNamespace(lower=[-2]*14, upper=[2]*14, max_displacement=4., max_tracking_error=.02,
+                          max_measured_velocity=.5, period_s=.02, command_timeout_s=.1)
+    state = {k.replace('.q', suffix): 0. for k in keys for suffix in ('.dq', '.tau')}
+    state.update(zip(keys, home))
+    activity = []
+    robot = SimpleNamespace(initial=home, previous=home, config=SimpleNamespace(**vars(cfg)), lock=RLock(),
+                            state_at=0., tick=1, writer=False, fault_context=None,
+                            transport=SimpleNamespace(last_active_weight=1.0),
+                            state=SimpleNamespace(motor_state=[SimpleNamespace(q=0., dq=0., tau_est=0.)]*29,
+                                imu_state=SimpleNamespace(rpy=[0.]*3, quaternion=[1., 0., 0., 0.])),
+                            observation=lambda: state, connect=lambda: activity.append('connect'),
+                            activate=lambda: activity.append('activate'), close=lambda: activity.append('close'))
+    def send(command):
+        robot.previous = np.array([command[k] for k in keys])
+        assert np.all(robot.previous >= robot.config.lower) and np.all(robot.previous <= robot.config.upper)
+        state.update(command)
+    robot.send = send
+    def release(robot, cfg, keys, send, poll, record, announce, target):
+        np.testing.assert_allclose(robot.previous, home)
+        activity.append('release')
+        record('normal_release_complete', final_weight=0.)
+    monkeypatch.setattr(series, 'controlled_release', release)
+    parts = []
+    for i, (label, first, last) in enumerate([('reach', .12, .17), ('lift', -.03, .09), ('bend', .21, .26)]):
+        parts.append(SimpleNamespace(label=label, display_name=label, plan_sha256=str(i), stretch=2.,
+                     times=np.array([0., .1, .32+i*.02]), positions=np.tile([[first], [first], [last]], (1, 14)),
+                     contract=dict(arm_sdk=dict(max_velocity=.25+i*.02, max_acceleration=.8),
+                     motion_limits=dict(target_duration_s=1., trace_displacement_rad=.3, trace_tracking_margin_rad=.02,
+                                        transition_velocity_rad_s=.45, transition_acceleration_rad_s2=1.))))
+    messages = []
+    fired = False
+    def poll():
+        nonlocal fired
+        if not fired and messages and messages[-1].startswith('Moving to the first pose of lift'):
+            fired = True
+            return action
+        return 'continue'
+    log = StringIO()
+    def execute():
+        series.play(robot, cfg, parts, home, poll, log, lambda: activity.append('damp'),
+                    messages.append, lambda: series.REGULAR_STANDING)
+    if action == 'stop':
+        with pytest.raises(series.EmergencyStop):
+            execute()
+        assert activity == ['connect', 'activate', 'close', 'damp']
+        return
+    execute()
+    assert activity == ['connect', 'activate', 'release', 'close']
+    events = [json.loads(line) for line in log.getvalue().splitlines()]
+    transitions = [r for r in events if r['event'] == 'transition']
+    assert transitions[0]['phase'] == 'pre_replay'
+    assert transitions[-1]['phase'] == 'return_home_ramp'
+    assert transitions[-1]['target_rad'] == home.tolist()
+    expected_count = 1 if action == 'complete' else len(parts)
+    assert [r['label'] for r in events if r['event'] == 'segment_complete'] == [m.label for m in parts[:expected_count]]
+    if action == 'continue':
+        for step, before, after in zip(transitions[1:-1], parts[:-1], parts[1:], strict=True):
+            assert step['phase'] == 'between_traces'
+            np.testing.assert_allclose(step['start_rad'], before.positions[-1])
+            assert step['target_rad'] == after.positions[0].tolist()
+        assert [r['max_velocity_rad_s'] for r in events if r['event']=='motion_bounds' and r['phase']=='trace'] == [
+            m.contract['arm_sdk']['max_velocity'] for m in parts]
+        assert len([r for r in events if r['event']=='checkpoint' and r['phase']=='ready_to_replay']) == 3
+    spec = dict(segments=[dict(plan_sha256=m.plan_sha256, first_rad=m.positions[0].tolist(),
+                               duration_s=m.times[-1]/m.stretch) for m in parts])
+    identity = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+    header = dict(sequence_sha256=identity, backend='simulation', spec=spec)
+    path = tmp_path/'sequence.jsonl.gz'
+    path.write_bytes(gzip.compress((json.dumps(header)+'\n'+log.getvalue()).encode()))
+    done, early = series.verify_capture(path, identity, 'simulation')
+    assert len(done) == expected_count and early == (action == 'complete')
+
+
+def test_hardware_sequence_requires_matching_rehearsal_before_transport(tmp_path, monkeypatch):
+    import g1_trace_replay as cli
+    from copy import deepcopy
+
+    contract = dict(replay_plan_sha256='a', replay_scope=dict(stretch=1, label='one'),
+                    arm_sdk=dict(max_velocity=.2, max_acceleration=.8, max_measured_velocity=.5),
+                    motion_limits=dict(trace_displacement_rad=.7), robot_serial='robot1')
+    draft = tmp_path/'draft.json'
+    cli.write_json(draft, contract)
+    cfg = dict(runner_sha256={}, archive_root='archive')
+    def member(name):
+        return SimpleNamespace(label=name, contract=deepcopy(contract), params={'home_position':draft},
+                               source_sha='src-'+name, plan_sha256='plan-'+name, draft=draft,
+                               stretch=1, positions=np.zeros((2,14)), duration=.2)
+    parts = [member('one'),member('two')]
+    monkeypatch.setattr(series, 'execute', lambda *args: pytest.fail('unexpected transport'))
+    with pytest.raises(ValueError, match='exact ordered selection'):
+        cli.play_sequence(parts, cfg, tmp_path, simulated=False, check_only=True)
+    parts[1].contract['arm_sdk']['max_measured_velocity'] = .7
+    with pytest.raises(ValueError, match='common robot'):
+        cli.play_sequence(parts, cfg, tmp_path, simulated=False, check_only=True)
+    assert not (tmp_path/'archive').exists()

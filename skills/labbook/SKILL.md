@@ -97,6 +97,10 @@ a named-joint trace into a reviewable offline plan. Follow the
 approved contract, simulation rehearsal, and one-segment execution on the
 robot host. The operator confirms the phase changes at the terminal. A local plan or passing simulation does not authorize motion.
 
+When designing or revising physical replay tools, use the [physical replay review guidance](workflows/physical-replay-review.md) to scope operator decisions, explain the basis of limits, and verify that the archived setup and whole-body measurements support the intended reproduction.
+
+When a proposed physical replay exceeds a command velocity or acceleration limit, show both actual planned peaks beside the current limits, the excess, the joint, source and playback times, and the local movement in plain language. Use the prepared trajectory and its selected clock. Offer the terminal rate review in the hardware workflow so the operator can accept or decline the exception for that exact plan and stretch. Preserve the decision and matching simulation evidence in the labbook.
+
 ## Fundamental rules
 
 ### 1. Reference sources of truth; do not duplicate them
