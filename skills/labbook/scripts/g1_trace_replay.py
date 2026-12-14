@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from archive_hardware_review import archive
+from g1_replay_voice import RobotAnnouncements, test_speaker
 import replay_unitree_g1 as runner
 
 TOOLS = Path(__file__).resolve().parent
@@ -303,7 +304,9 @@ def run(args, *, verify_only=False, host_lock_held=False):
                         patch.object(runner, 'speech_program', return_value=['true']):
                     runner.execute(SimpleNamespace(**params, mode='rehearse', output=log))
             else:
-                runner.execute(SimpleNamespace(**params, mode='execute', output=log))
+                # Route the existing phase callbacks to the robot. Keep the pinned control engine intact.
+                with RobotAnnouncements(label) as speaker, patch.object(runner, 'EnglishAnnouncements', return_value=speaker):
+                    runner.execute(SimpleNamespace(**params, mode='execute', output=log))
         finally:
             if log.is_file():
                 archive_path = persist(log, archive_root)
@@ -313,6 +316,9 @@ def run(args, *, verify_only=False, host_lock_held=False):
                               home_sha256=sha(params['home_position']), runner_sha256=config['runner_sha256'],
                               launcher_sha256=launcher_sha, sdk_revision=scope['sdk_revision'],
                               archive=archive_path.name, raw_sha256=sha(log))
+                if args.backend == 'physical':
+                    record['announcements'] = dict(backend='Unitree G1 AudioClient', language='English',
+                                                   speaker_id=1, module_sha256=sha(TOOLS / 'g1_replay_voice.py'))
                 for name, path in [('plan.json', plan), ('draft.json', draft),
                                    (f"contract.{record['effective_contract_sha256']}.json", params['contract'])]:
                     destination = archive_root / name
@@ -405,6 +411,11 @@ def run_selected(args):
     config_path = args.config.resolve(strict=True)
     config = document(config_path)
     root = (config_path.parent / config['workspace']).resolve()
+    if getattr(args, 'test_voice', False):
+        if args.traces or args.all or args.remaining:
+            raise ValueError('--test-voice takes no trace or series selection.')
+        test_speaker(document(root / config['template'])['arm_sdk'])
+        return
     paths = list(args.traces)
     if args.all or args.remaining:
         if paths:
@@ -467,6 +478,7 @@ def main():
         if name == 'simulation':
             options.add_argument('--viewer', action='store_true', help='Show a measured JSONL(.gz) capture in MuJoCo')
         if name == 'physical':
+            options.add_argument('--test-voice', action='store_true', help='Say one English test phrase on the robot without starting replay')
             options.add_argument('--review', action='store_true', help='Review this setup without starting motion')
             options.add_argument('--enable-motion', action='store_true', help='Start operator-controlled physical replay')
     args = parser.parse_args()

@@ -207,3 +207,18 @@ bash replay-simulation.sh --all
 bash replay-physical.sh --all --enable-motion
 bash replay-physical.sh --remaining --enable-motion
 ```
+
+### Onboard voice prompts
+
+During physical file-path replay, the G1 speaks English using its onboard audio
+service. It names the gesture, announces the approach and playback start, says
+when it is holding for Enter, and announces pause, resume, the return home and
+handoff. Stop and fault prompts report the Damping request. The same operator
+instructions remain visible in the terminal. A worker sends the audio requests
+so a slow speaker cannot delay the arm loop. A newer phase supersedes speech
+still waiting to be sent.
+
+To check the speaker from PC2 without starting replay, run
+`bash replay-physical.sh --test-voice` and listen for “This is the robot speaker.
+English replay voice test.” The terminal reports whether the G1 accepted the
+request. This command uses the configured robot network interface and volume.
