@@ -167,3 +167,35 @@ A replay setup can specify `trace_tracking_margin_rad` in addition to the total 
 Every sampled phase writes the 29 body motor positions (`body_measured_rad`), velocities (`body_measured_velocity_rad_s`) and estimated torques (`body_estimated_torque_nm`) in the SDK motor-slot order named by `body_joint_order` in the header. The arrays, pelvis IMU quaternion (w, x, y, z), robot tick and monotonic feedback receipt time refer to the same low-state snapshot. Samples are taken at the replay logger's cadence. Existing arm targets and arm measurement arrays use the separate 14-element `joint_order`. Command authority remains confined to the arms. SDK guard faults with diagnostic context also include the joint vectors and orientation at the triggering tick.
 
 Use the URDF digest in the log header when replaying measured joint positions. A full-body pose replay can show leg and waist movement and pelvis orientation. Global root translation, ground contacts and finger positions are outside this measurement set. Historical arm-only replay logs retain their original coverage.
+
+## Run one trace by file path
+
+The operator entry points accept a combined CSV (`source_time_s` and 14 named
+`published_observed:` columns) or an exported single-segment trajectory plan.
+On PC2 use the installed scripts, or invoke these files from the toolkit scripts
+directory. Quote the trace path if it contains spaces.
+
+```sh
+bash replay-simulation.sh "/path/to/trace.csv"
+bash replay-physical.sh "/path/to/trace.csv" --check
+bash replay-physical.sh "/path/to/trace.csv" --enable-motion
+```
+
+The simulation command runs the full approach, playback, return and release in
+MuJoCo. The physical command defaults to an offline check. The first physical invocation with `--enable-motion` presents the review if needed. To review separately, run `bash replay-physical.sh "/path/to/trace.csv" --review` at the PC2
+terminal after its rehearsal. Physical execution keeps the live mode check and
+operator checkpoints. Both commands replay only the supplied trace.
+
+The PC2 configuration defaults to the sibling private notebook's
+`embodiment/g1_29dof/pc2-replay.json`. Use `--config FILE` to select another
+installed setup. Paths in that file resolve from its declared workspace.
+Known CSVs and plans select their existing setup by SHA-256. A new CSV gets an
+unsigned plan under the configured template's ceilings. Its duration multiplier
+can increase to satisfy the command speed and acceleration limits. An explicit
+plan JSON carries its own recorded joint projection. Results include the log,
+plan, configuration hashes and compressed archive in the configured notebook.
+
+For a measured hardware or simulation capture, the same simulation entry point
+accepts a JSONL or compressed JSONL. It reconstructs the saved poses with the
+configured MuJoCo renderer. Append `--viewer` to display them. Physical replay
+accepts trajectory plans and published-observation CSVs.
