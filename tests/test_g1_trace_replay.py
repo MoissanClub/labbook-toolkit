@@ -105,3 +105,17 @@ def test_batch_preserves_order_and_stops_on_fault(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError,match='guard stop'):
         cli.run_selected(args)
     assert calls==paths[:2]
+
+
+def test_review_cannot_inherit_a_different_speed_limit():
+    from copy import deepcopy
+    draft = dict(arm_sdk={'max_velocity':0.1}, motion_limits={}, replay_scope={}, replay_plan_sha256='p',
+                 urdf_sha256='u', robot_serial='g1', firmware='1', payload_and_tool_model='hands',
+                 mode_and_manufacturer_procedure='Regular', support_and_stop_procedure='gantry',
+                 emergency_damping={'sha256':'d','reviewed':False})
+    signed = deepcopy(draft)
+    signed['emergency_damping']['reviewed'] = True
+    cli.verify_review_settings(draft,signed)
+    signed['arm_sdk']['max_velocity']=0.2
+    with pytest.raises(ValueError, match='arm_sdk'):
+        cli.verify_review_settings(draft,signed)

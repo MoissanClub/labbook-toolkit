@@ -168,6 +168,19 @@ def verify_rehearsal(entry, cache, root, draft, plan_hash, duration):
     return verify_log(log, plan_hash, actual, duration)
 
 
+def verify_review_settings(draft, receipt):
+    # Review changes operator attestations. Every setting that drives the robot must still
+    # match the exact draft that completed rehearsal, including the independent Damping helper.
+    for key in ('arm_sdk', 'motion_limits', 'replay_scope', 'replay_plan_sha256',
+                'urdf_sha256', 'robot_serial', 'firmware', 'payload_and_tool_model',
+                'mode_and_manufacturer_procedure', 'support_and_stop_procedure'):
+        if draft[key] != receipt.get(key):
+            raise ValueError(f'Reviewed {key} differs from the rehearsed setup.')
+    for key, value in draft['emergency_damping'].items():
+        if key != 'reviewed' and receipt['emergency_damping'].get(key) != value:
+            raise ValueError('Reviewed Damping helper differs from the rehearsed setup.')
+
+
 def persist(log, directory):
     directory.mkdir(parents=True, exist_ok=True)
     dest = directory / (log.name+'.gz')
@@ -246,6 +259,8 @@ def run(args, *, verify_only=False, host_lock_held=False):
     archive_root = root / config['archive_root']/(date.today().isoformat()+'-g1-29-trace-replay')/plan_hash
     if args.backend == 'physical':
         verify_rehearsal(entry, cache, root, draft, plan_hash, duration)
+        if receipt.is_file():
+            verify_review_settings(setup, document(receipt))
         if verify_only:
             return (setup, receipt, params, config, root) if not receipt.exists() else None
         if (args.review or args.enable_motion) and not receipt.exists():
