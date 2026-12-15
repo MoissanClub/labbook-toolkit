@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/labbook/scr
 import g1_replay_sequence as series
 
 
-@pytest.mark.parametrize('action', ['continue', 'complete', 'stop'])
+@pytest.mark.parametrize('action', ['continue', 'complete', 'stop', 'stale_mode', 'changed_mode'])
 def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
     clock = [0.0]
     def advance(dt):
@@ -54,8 +54,25 @@ def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
                                         transition_velocity_rad_s=.45, transition_acceleration_rad_s2=1.))))
     messages = []
     fired = False
+    test_mode = action in ('stale_mode', 'changed_mode')
+    if test_mode:
+        mode = pytest.importorskip('g1_replay_mode', exc_type=ImportError)
+        reader = mode.SportModeReader()
+        reader.receive(mode.SportModeState_(501, 0, 0, 0.))
+    else:
+        def reader():
+            return series.REGULAR_STANDING
+
+    def announce(message):
+        messages.append(message)
+        if test_mode and message.startswith('Replay fault'):
+            # A fresh update between the decision and the fault log must not overwrite the evidence.
+            reader.receive(mode.SportModeState_(501, 0, 0, 0.))
+
     def poll():
         nonlocal fired
+        if action == 'changed_mode' and messages and messages[-1].startswith('Holding the first pose'):
+            reader.receive(mode.SportModeState_(501, 1, 0, 0.))
         if not fired and messages and messages[-1].startswith('Moving to the first pose of lift'):
             fired = True
             return action
@@ -63,7 +80,35 @@ def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
     log = StringIO()
     def execute():
         series.play(robot, cfg, parts, home, poll, log, lambda: activity.append('damp'),
-                    messages.append, lambda: series.REGULAR_STANDING)
+                    announce, reader)
+    if test_mode:
+        with pytest.raises(RuntimeError, match='before starting playback'):
+            execute()
+        assert activity == ['connect', 'activate', 'close', 'damp']
+        events = [json.loads(line) for line in log.getvalue().splitlines()]
+        assert not any(e.get('phase') == 'replay' for e in events)
+        decision, = [e for e in events if e['event'] == 'locomotion_mode_decision'
+                     and e['phase'] == 'before_playback']
+        fault, = [e for e in events if e['event'] == 'fault']
+        assert fault['phase'] == 'before_playback'
+        assert 'reach stopped before starting playback' in fault['detail']
+        assert 'Required FSM/submode 501/0' in fault['detail']
+        assert not decision['passed'] and decision['required'] == [501, 0]
+        assert fault['last_mode_decision'] == {k: decision[k] for k in fault['last_mode_decision']}
+        snapshot = decision['fsm']
+        assert snapshot['received_unix_ns'] > 0
+        assert snapshot['read_host_s'] - snapshot['received_host_s'] == pytest.approx(snapshot['age_s'])
+        if action == 'stale_mode':
+            assert fault['reason'] == 'fsm_stale' and 'limit 250 ms' in fault['detail']
+            assert snapshot['pair'] == [501, 0] and snapshot['status'] == 'stale'
+            assert snapshot['age_s'] > .25 and decision['observed'] is None
+        else:
+            assert fault['reason'] == 'fsm_submode_mismatch'
+            assert 'Received 501/1 (fresh, 0.0 ms old)' in fault['detail']
+            assert snapshot['pair'] == decision['observed'] == [501, 1]
+            assert snapshot['status'] == 'fresh' and snapshot['age_s'] == 0.
+        assert reader() == (501, 0)
+        return
     if action == 'stop':
         with pytest.raises(series.EmergencyStop):
             execute()
@@ -79,6 +124,10 @@ def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
     expected_count = 1 if action == 'complete' else len(parts)
     assert [r['label'] for r in events if r['event'] == 'segment_complete'] == [m.label for m in parts[:expected_count]]
     if action == 'continue':
+        checks = [e for e in events if e['event'] == 'locomotion_mode_decision'
+                  and e['phase'] == 'before_playback']
+        assert [e['segment_index'] for e in checks if e['passed']] == [0, 1, 2]
+        assert all(e['fsm']['status'] == 'synthetic' for e in events if e['event'] == 'sample')
         for step, before, after in zip(transitions[1:-1], parts[:-1], parts[1:], strict=True):
             assert step['phase'] == 'between_traces'
             np.testing.assert_allclose(step['start_rad'], before.positions[-1])
@@ -94,6 +143,20 @@ def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
     path.write_bytes(gzip.compress((json.dumps(header)+'\n'+log.getvalue()).encode()))
     done, early = series.verify_capture(path, identity, 'simulation')
     assert len(done) == expected_count and early == (action == 'complete')
+
+
+@pytest.mark.parametrize('pair,status,reason,detail', [
+    (None, 'missing', 'fsm_missing', 'No locomotion feedback received'),
+    ((1, 0), 'fresh', 'fsm_id_mismatch', 'Received 1/0 (fresh, 28.9 ms old)'),
+    ((501, 1), 'fresh', 'fsm_submode_mismatch', 'Received 501/1 (fresh, 28.9 ms old)'),
+])
+def test_mode_rejection_from_decision(pair, status, reason, detail):
+    snapshot = dict(pair=pair, status=status, age_s=.028878 if pair else None)
+    decision = dict(phase='between_traces', required=(501, 0), fsm=snapshot)
+    error = series.ModeRejection('lift', decision)
+    assert error.reason == reason
+    assert 'lift stopped before approaching the first pose' in str(error)
+    assert detail in str(error)
 
 
 def test_hardware_sequence_requires_matching_rehearsal_before_transport(tmp_path, monkeypatch):

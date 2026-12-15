@@ -253,17 +253,54 @@ def test_sport_mode_reader_expires_and_closes(monkeypatch):
     monkeypatch.setattr(reader, "ChannelSubscriber", lambda topic, schema: subscriber)
     now = 42.0
     monkeypatch.setattr(reader.time, "monotonic", lambda: now)
+    monkeypatch.setattr(reader.time, "time_ns", lambda: 1797363851110096378)
     with reader.sport_mode_reader(cfg) as read:
         factory.assert_called_once_with(0, "test")
         assert read() is None
+        missing = read.snapshot(40.)
+        assert missing["status"] == "missing"
+        assert all(missing[k] is None for k in ("pair", "received_host_s", "received_unix_ns", "age_s"))
         receive, = subscriber.Init.call_args.args
         receive(reader.SportModeState_(501, 0, 0, 0.0))
         assert read() == (501, 0)
-        now += .251
+        now += .250
+        assert read() == (501, 0)
+        assert read.snapshot(40.) == dict(pair=(501, 0), status="fresh", received_host_s=2.,
+                                         received_unix_ns=1797363851110096378, read_host_s=2.25,
+                                         age_s=.25, max_age_s=.25)
+        now += .001
         assert read() is None
+        stale = read.snapshot(40.)
+        assert stale["status"] == "stale" and stale["pair"] == (501, 0)
+        assert stale["age_s"] == pytest.approx(.251)
+        assert stale["received_host_s"] == 2.
         receive(reader.SportModeState_(1, 0, 0, 0.0))
         assert read() == (1, 0)
+        assert read.snapshot(40.)["age_s"] == 0.
+        assert stale["pair"] == (501, 0)
     subscriber.Close.assert_called_once()
+
+
+def test_mode_decision_distinguishes_missing_and_expired_feedback(monkeypatch):
+    import pytest
+    from g1_replay_session import ModeLog
+
+    mode = pytest.importorskip("g1_replay_mode", exc_type=ImportError)
+    clock = [30.]
+    monkeypatch.setattr(mode.time, "monotonic", lambda: clock[0])
+    reader = mode.SportModeReader()
+    records = []
+    log = ModeLog(reader, 30., lambda event, **fields: records.append(fields))
+    assert log.check() is None
+    reader.receive(mode.SportModeState_(501, 0, 0, 0.))
+    clock[0] += .25
+    assert log.check() == (501, 0)
+    clock[0] += .01
+    assert log.check() is None
+    assert [r["fsm"]["status"] for r in records] == ["missing", "fresh", "stale"]
+    assert [r["fsm"]["pair"] for r in records] == [None, (501, 0), (501, 0)]
+    assert [r["observed"] for r in records] == [None, (501, 0), None]
+    assert [r["passed"] for r in records] == [False, True, False]
 
 
 def test_read_only_mode_check_waits_then_exits(monkeypatch, capsys):
@@ -419,6 +456,9 @@ def test_replay_transitions_use_live_start_and_standing_home(monkeypatch):
         for event in completed_ramps:
             assert 30.0 <= event["elapsed_s"] <= 30.07
         for sample in (e for e in events if e["event"] == "sample"):
+            assert sample["fsm"]["status"] == "synthetic"
+            assert sample["fsm"]["pair"] == [501, 0]
+            assert sample["fsm"]["received_host_s"] is None
             assert sample["body_measured_rad"] == list(range(29))
             assert sample["body_measured_velocity_rad_s"] == [-i for i in range(29)]
             assert sample["body_estimated_torque_nm"] == [i/2 for i in range(29)]

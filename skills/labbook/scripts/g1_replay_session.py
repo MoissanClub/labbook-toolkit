@@ -294,6 +294,31 @@ def controlled_release(robot, cfg, keys, send, poll, record, announce, home=None
     record("normal_release_complete", final_weight=0.0)
 
 
+class ModeLog:
+    """Record the exact snapshot used at each gate, independent of joint feedback."""
+
+    def __init__(self, reader, begin, record):
+        self.reader = reader
+        self.begin = begin
+        self.record = record
+        self.last_decision = None
+
+    def snapshot(self):
+        if hasattr(self.reader, "snapshot"):
+            return self.reader.snapshot(self.begin)
+        # Offline rehearsals use a synthetic constant mode, without DDS timestamps.
+        return dict(pair=self.reader(), status="synthetic", read_host_s=time.monotonic() - self.begin,
+                    received_host_s=None, received_unix_ns=None, age_s=None, max_age_s=None)
+
+    def check(self, phase="readiness"):
+        fsm = self.snapshot()
+        observed = fsm["pair"] if fsm["status"] in ("fresh", "synthetic") else None
+        self.last_decision = dict(phase=phase, fsm=fsm, observed=observed, required=REGULAR_STANDING,
+                                  passed=observed == REGULAR_STANDING)
+        self.record("locomotion_mode_decision", **self.last_decision)
+        return observed
+
+
 def wait_regular(read_mode, controls, record, announce):
     previous = object()
     while True:
@@ -326,6 +351,8 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
     def record(event, **fields):
         log.write(json.dumps({"event": event, "host_elapsed_s": time.monotonic() - begin, **fields}) + "\n")
 
+    mode_log = ModeLog(read_mode, begin, record)
+
     def observe():
         state = robot.observation()
         return np.array([state[k] for k in keys]), np.array([state[k] for k in dq_keys])
@@ -352,7 +379,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
         q = np.array([state[k] for k in keys])
         dq = np.array([state[k] for k in dq_keys])
         record(
-            "sample", phase=phase, trace_time_s=trace_time,
+            "sample", phase=phase, trace_time_s=trace_time, fsm=mode_log.snapshot(),
             host_command_started_s=command_started, host_observation_read_s=observed_at,
             target=target.tolist(), measured=q.tolist(), measured_velocity=dq.tolist(),
             robot_tick=tick, pelvis_roll_rad=float(roll), pelvis_pitch_rad=float(pitch),
@@ -502,20 +529,20 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
     try:
         announce("Controls: P to pause or resume. S or Control C for Damping. C to complete and return to stock control.")
         controls("readiness check")
-        wait_regular(read_mode, controls, record, announce)
+        wait_regular(mode_log.check, controls, record, announce)
         robot.connect()
         while True:
-            wait_regular(read_mode, controls, record, announce)
+            wait_regular(mode_log.check, controls, record, announce)
             validate_acquisition(observe()[0])
             announce("Regular mode confirmed. Check the clear return path to home. Press Enter to acquire arm control at the current measured pose.")
-            while read_mode() == REGULAR_STANDING:
+            while mode_log.check("await_acquisition") == REGULAR_STANDING:
                 if controls("readiness check") == "continue":
                     break
                 time.sleep(0.05)
             else:
                 continue
             validate_acquisition(observe()[0])
-            if read_mode() == REGULAR_STANDING:
+            if mode_log.check("acquisition") == REGULAR_STANDING:
                 record("locomotion_mode_at_acquisition", observed=REGULAR_STANDING)
                 break
         robot.activate()
@@ -571,7 +598,8 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
         fault = error
         if activated:
             announce("Replay fault. Stopping arm replay and requesting Damping mode.")
-        record("fault", detail=str(error), sdk_context=robot.fault_context)
+        record("fault", detail=str(error), sdk_context=robot.fault_context,
+               last_mode_decision=mode_log.last_decision)
     finally:
         try:
             try:

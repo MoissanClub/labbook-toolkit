@@ -211,6 +211,40 @@ bash replay-simulation.sh --remaining
 bash replay-physical.sh --remaining --enable-motion
 ```
 
+### Inspect locomotion feedback in the replay log
+
+Each joint `sample` includes a separate `fsm` snapshot from `rt/sportmodestate`.
+The two topics arrive independently. A recent joint sample does not establish
+the age of the mode reading. One mode update can appear in many samples.
+
+| Field within `fsm` | Meaning |
+|---|---|
+| `pair` | Last raw `[fsm_id, fsm_mode]` pair, retained even after expiry |
+| `status` | `fresh`, `stale`, `missing` before first receipt, or `synthetic` in simulation |
+| `received_host_s` | PC2 subscriber callback time in seconds relative to the replay clock origin. Can be negative for an earlier receipt. |
+| `received_unix_ns` | PC2 wall-clock time at receipt, in Unix nanoseconds |
+| `read_host_s` | Time the replay sampled this mode, on the same monotonic timeline as `host_elapsed_s` |
+| `age_s`, `max_age_s` | Elapsed monotonic time since receipt and the 0.250 s freshness limit |
+
+Receipt times are local to PC2. The message has no robot acquisition timestamp.
+Missing and synthetic readings have null receipt times and age.
+
+Each `locomotion_mode_decision` logs the snapshot used for the check, phase,
+effective `observed` value, `required` pair and `passed` result. Missing or stale
+feedback yields a null `observed` value. In an ordered replay, inspect the
+`before_playback` decision immediately after Enter. A `fault` includes
+`last_mode_decision` so a subsequent update cannot replace that evidence.
+For faults unrelated to mode, this is the most recent check and may predate
+the fault. Inspect `detail` and the decision time before attributing a cause.
+
+For ordered replay, a rejected approach or playback check adds the failed
+`phase` and a `reason` to the fault. The terminal and `detail` identify the
+gesture, required pair, and available reading with its age. The codes
+`fsm_id_mismatch` and `fsm_submode_mismatch` describe an unexpected pair.
+`fsm_stale` preserves the expired pair for diagnosis. `fsm_missing` means
+no reading was available. These codes explain the runner's decision. A
+submode alone cannot establish whether a foot moved.
+
 ### Review planned joint rates
 
 Preview the proposed timing from the terminal. For each gesture the preview shows both signed peaks, the existing absolute limits, the excess, the arm joint, and the playback and source times. Velocity uses the interval midpoint. Acceleration uses the sample boundary and includes starts and stops. The motion description uses joint angle changes and, when the model provides the palm chain, its motion relative to the torso. These are planned quantities.

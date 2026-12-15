@@ -15,10 +15,33 @@ import numpy as np
 import replay_unitree_g1 as runner
 from g1_replay_session import (
     CompleteReplay, EmergencyStop, HOME_TOLERANCE, REGULAR_STANDING, HandoffTransport,
-    PelvisTiltDiagnostics, body_measurement, controlled_release, phase_bounds,
+    ModeLog, PelvisTiltDiagnostics, body_measurement, controlled_release, phase_bounds,
     validate_motion_limits, validate_path, wait_regular,
 )
 from g1_replay_voice import RobotAnnouncements
+
+
+class ModeRejection(RuntimeError):
+    """Explain a failed check from its saved snapshot without rereading DDS."""
+
+    def __init__(self, gesture, decision):
+        fsm = decision["fsm"]
+        pair = fsm["pair"]
+        expected = decision["required"]
+        stage = ("before starting playback" if decision["phase"] == "before_playback"
+                 else "before approaching the first pose")
+        if fsm["status"] == "missing" or pair is None:
+            self.reason = "fsm_missing"
+            detail = "No locomotion feedback received."
+        elif fsm["status"] == "stale":
+            self.reason = "fsm_stale"
+            detail = (f"Last reading {pair[0]}/{pair[1]} was stale "
+                      f"({fsm['age_s'] * 1000:.1f} ms old, limit {fsm['max_age_s'] * 1000:g} ms).")
+        else:
+            self.reason = "fsm_id_mismatch" if pair[0] != expected[0] else "fsm_submode_mismatch"
+            age = "" if fsm["age_s"] is None else f", {fsm['age_s'] * 1000:.1f} ms old"
+            detail = f"Received {pair[0]}/{pair[1]} ({fsm['status']}{age})."
+        super().__init__(f"{gesture} stopped {stage}. Required FSM/submode {expected[0]}/{expected[1]}. {detail}")
 
 
 def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
@@ -34,6 +57,8 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
 
     def record(event, **fields):
         log.write(json.dumps({"event": event, "segment_index": index, "label": member.label, "host_elapsed_s": time.monotonic() - begin, **fields}) + "\n")
+
+    mode_log = ModeLog(read_mode, begin, record)
 
     def observe():
         state = robot.observation()
@@ -61,7 +86,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
         q = np.array([state[k] for k in keys])
         dq = np.array([state[k] for k in dq_keys])
         record(
-            "sample", phase=phase, trace_time_s=trace_time,
+            "sample", phase=phase, trace_time_s=trace_time, fsm=mode_log.snapshot(),
             host_command_started_s=command_started, host_observation_read_s=observed_at,
             target=target.tolist(), measured=q.tolist(), measured_velocity=dq.tolist(),
             robot_tick=tick, pelvis_roll_rad=float(roll), pelvis_pitch_rad=float(pitch),
@@ -209,21 +234,21 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
     try:
         announce("Controls: P to pause or resume. S or Control C for Damping. C to complete and return to stock control.")
         controls("readiness check")
-        wait_regular(read_mode, controls, record, announce)
+        wait_regular(mode_log.check, controls, record, announce)
         robot.connect()
         while True:
-            wait_regular(read_mode, controls, record, announce)
+            wait_regular(mode_log.check, controls, record, announce)
             validate_acquisition(observe()[0])
             announce(f"Ready for {len(members)} gestures. Arms stay under replay control between gestures. "
                      "Check the full path and return home. Press Enter to acquire arm control.")
-            while read_mode() == REGULAR_STANDING:
+            while mode_log.check("await_acquisition") == REGULAR_STANDING:
                 if controls("readiness check") == "continue":
                     break
                 time.sleep(0.05)
             else:
                 continue
             validate_acquisition(observe()[0])
-            if read_mode() == REGULAR_STANDING:
+            if mode_log.check("acquisition") == REGULAR_STANDING:
                 record("locomotion_mode_at_acquisition", observed=REGULAR_STANDING, gesture_count=len(members),
                        policy="retain arm control until final standing-home handoff")
                 break
@@ -239,8 +264,8 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
                 positions = member.positions
                 bounds = member.contract["arm_sdk"]
                 phase_name = "pre_replay" if index == 0 else "between_traces"
-                if read_mode() != REGULAR_STANDING:
-                    raise RuntimeError("Stationary Regular mode is required before approaching the next first pose.")
+                if mode_log.check(phase_name) != REGULAR_STANDING:
+                    raise ModeRejection(member.display_name, mode_log.last_decision)
                 phase(phase_name, f"Moving to the first pose of {member.display_name}.")
                 ramp(phase_name, observe()[0], positions[0])
                 settle(phase_name, positions[0])
@@ -248,8 +273,8 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
                                   bounds["max_velocity"], bounds["max_acceleration"])
                 checkpoint("ready_to_replay", positions[0],
                            f"Holding the first pose of {member.display_name}. Press Enter to replay.")
-                if read_mode() != REGULAR_STANDING:
-                    raise RuntimeError("Stationary Regular mode is required before starting playback.")
+                if mode_log.check("before_playback") != REGULAR_STANDING:
+                    raise ModeRejection(member.display_name, mode_log.last_decision)
                 phase("replay", f"Starting {member.display_name}.")
                 started = replay_clock()
                 elapsed = 0.0
@@ -283,7 +308,11 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
         fault = error
         if activated:
             announce("Replay fault. Stopping arm replay and requesting Damping mode.")
-        record("fault", detail=str(error), sdk_context=robot.fault_context)
+        fields = {}
+        if isinstance(error, ModeRejection):
+            fields.update(reason=error.reason, phase=mode_log.last_decision["phase"])
+        record("fault", detail=str(error), sdk_context=robot.fault_context,
+               last_mode_decision=mode_log.last_decision, **fields)
     finally:
         try:
             try:
