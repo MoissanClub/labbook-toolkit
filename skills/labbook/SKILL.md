@@ -1,6 +1,6 @@
 ---
 name: labbook
-description: Record and maintain durable robotics development, simulation, pre-lab, physical-run, post-lab, and publication evidence in the robotics labbook. Use for robotics work in directories whose path contains a component starting with `lerobot`, and whenever the user asks to log robotics activities or update the labbook.
+description: Record and maintain durable robotics development, simulation, pre-lab, physical-run, post-lab, and publication evidence in the robotics labbook. Use for robotics work in directories whose path contains a component starting with `lerobot`, and whenever the user asks to log robotics activities or update the labbook. Use for "the last physical session", "the last simulation session", "the next plan", and equivalent notebook queries.
 ---
 
 # Robotics Lab Book Skill
@@ -28,11 +28,19 @@ When the operator has authorized synchronization, stage the intended
 records, commit, push to the configured private notebook, and verify the
 push. Publication of research results uses the separate publish workflow.
 
+## Notebook layout and direct lookups
+
+Follow [notebook layout and navigation](workflows/notebook.md) for every plan, session, run and lookup. Resolve the private notebook first. For a direct lookup, use [labbook_lookup.py](scripts/labbook_lookup.py) with `last-physical`, `last-simulation` or `next-plan` respectively. Use Python 3.10+ with PyYAML. If the default Python lacks it, check existing robotics environments such as the lerobot Conda environment before installing anything. Read and cite the returned record. Answer directly without launching a session, asking for a backlog selection or commanding equipment.
+
+- Put future work in `plans/<stable-slug>/plan.md` and [plan.yaml](schemas/plan.yaml). Keep one-off tools and tests with the plan. Use readiness, unmet dependencies and priority for selection.
+- Create `sessions/YYYY-MM-DD-<slug>/` only for work that actually began. Record the plan IDs and private Git revisions, the actual environment and the offset-aware start time for each execution. Include failed attempts and read-only measurements. Preserve mixed sessions and query each environment separately.
+- Use `python3 scripts/labbook_lookup.py check` from the skill directory before committing notebook changes. Validate new links and resolve layout errors. Preserve incomplete evidence and flag unresolved legacy gaps.
+
 ## Pending work discovery and handoff
 
 At the start of a development, pre-lab, or physical-lab session, after refreshing the skill:
 
-- Scan `ideas/`, `experiments/`, and project status files for unresolved work, including unimplemented ideas, unfinished simulations, and pending physical validation. Do not rely on a manually curated backlog alone.
+- Scan `plans/`, `ideas/`, `experiments/`, and project status files for unresolved work, including unimplemented ideas, unfinished simulations, and pending physical validation. Do not rely on a manually curated backlog alone.
 - Read the status and next action of candidates relevant to the current robot, repository, and available hardware. Distinguish `proposed`, `in_development`, `ready_for_lab`, `validation_pending`, `blocked`, `deferred`, and `completed` as conceptual states; do not assume all existing records already use this schema.
 - Show a short, prioritized list with ID, objective, current readiness, prerequisites, and recommended next action. Rank by expected information value, readiness, dependencies, and available robot access—not only age.
 - Ask the operator to select work when multiple candidates exist. Discovery does **not** authorize implementation, physical testing, or robot motion.
@@ -201,13 +209,8 @@ Never infer permission to actuate a physical robot from permission to update the
 
 ## Core relationships
 
-    Project -> Experiment -> Session -> Run -> Evidence
-                                          |
-                                          v
-                             Analysis -> Finding/Decision
-                                          |
-                                          v
-                                Share / Publish
+    Project -> Experiment -> Plan -> Session -> Run -> Evidence
+    Evidence -> Analysis -> Finding or decision -> Follow-up plan or publication
 
 An experiment may span multiple sessions. A session may contribute to multiple experiments. A session also contains non-run activities such as preflights, diagnostics, and cleanup.
 

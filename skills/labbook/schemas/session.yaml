@@ -1,16 +1,25 @@
-# A bounded period of physical robot access.
+# Save alongside session.md under sessions/YYYY-MM-DD-<slug>/ when work starts.
 id: SESSION-YYYYMMDD-NNN
-date: YYYY-MM-DD
+date: YYYY-MM-DD # actual local start date
+timezone: "" # IANA zone
 owner: ""
 participants: []
-location_label: "" # non-sensitive human label if useful
+location_label: ""
 experiments: []
-status: planned # planned|active|capture|review|closed
+status: active # active | capturing | review_pending | reviewed | closed
+plan_refs: []
+# - id: PLAN-EXAMPLE
+#   revision: "<full private Git commit containing the plan used>"
 capture:
-  method: live # live|retrospective|mixed
-  sources: [] # e.g. codex_session, claude_session, git, filesystem, telemetry, operator_recollection
-  coverage: unknown # complete|partial|unknown
+  method: live # live | retrospective | mixed
+  sources: []
+  coverage: unknown # complete | partial | unknown
   known_gaps: []
-runs: []
+runs: [] # IDs with matching runs/<ID>.yaml or .json
+activities: [] # actual measurements or diagnostics without a run
+# - kind: physical
+#   started_at: "2026-01-10T14:21:00+08:00"
+#   record: timeline.md
+#   summary: Read-only standing feedback collected.
 agent_sessions: []
 notes: ""

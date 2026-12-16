@@ -1,5 +1,7 @@
 # In-Lab
 
+At the first actual attempt, follow [record execution](notebook.md#record-execution). Pin the plan revision. Record a read-only diagnostic as an activity even if no run is created.
+
 Goal: preserve evidence while consuming as little operator attention as possible.
 
 For each meaningful run:

@@ -1,5 +1,7 @@
 # Post-Lab
 
+Review [execution records](notebook.md#record-execution) in place. Update the originating plan and put follow-up protocols under `plans/`. Check the layout before committing.
+
 This is the primary deep-review phase.
 
 Produce a review package containing:

@@ -2,7 +2,7 @@
 id: RUN-YYYYMMDD-NNN
 session: SESSION-YYYYMMDD-NNN
 experiments: []
-start_time: ""
+start_time: "" # actual ISO 8601 execution start with UTC offset
 environment:
   type: physical # physical|simulation
   robot: ""

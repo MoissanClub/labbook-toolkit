@@ -5,6 +5,10 @@ What commands did the runner issue? What did the robot or simulator do?
 The tools preserve each answer independently so a reviewer can locate where a
 trajectory diverged.
 
+For session history, plan selection and structure checks, use
+[labbook_lookup.py](labbook_lookup.py). See [notebook navigation](../workflows/notebook.md)
+for the queries and record formats.
+
 ## Choose an entry point
 
 | Task | Start here | Result |

@@ -1,0 +1,11 @@
+# Save under plans/<stable-slug>/plan.yaml alongside plan.md.
+id: PLAN-REPLACE-ME
+objective: ""
+experiments: []
+robot: ""
+status: draft # draft | ready | in_progress | blocked | completed | superseded
+priority: 100 # lower positive number first
+next_action: ""
+blockers: []
+depends_on: [] # plan IDs that must be completed before selection
+motion_authorized: false # readiness never grants motion permission

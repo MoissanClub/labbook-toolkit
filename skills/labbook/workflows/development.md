@@ -1,5 +1,7 @@
 # Development
 
+Keep proposed tests under [plans](notebook.md#record-a-plan). Only executed experimental simulations belong in dated sessions. Unit tests and mocks stay with their code.
+
 Use for ideation, implementation, simulation, and debugging away from physical hardware.
 
 1. Identify the active project and experiment/question.

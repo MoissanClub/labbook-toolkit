@@ -1,5 +1,7 @@
 # Retrospective Capture
 
+Use the [execution layout](notebook.md#record-execution) and date the session by actual activity. Keep unexecuted proposals in `plans/`. Preserve uncertainty in reconstructed times.
+
 Use when meaningful physical lab activity already happened but was not recorded live, especially before an agent session/context is closed.
 
 The goal is **preservation and reconstruction**, not deep post-lab analysis.

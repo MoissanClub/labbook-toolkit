@@ -19,7 +19,7 @@ The private notebook can point to an exact commit in a public code repository. A
 
 ## 2. Implemented functionality
 
-- The **labbook skill** covers development, pre-lab planning, in-lab capture, retrospective reconstruction, post-lab analysis, and publication. The toolkit includes YAML templates for experiments, sessions, and runs.
+- The **labbook skill** covers development, pre-lab planning, in-lab capture, retrospective reconstruction, post-lab analysis, and publication. The toolkit includes YAML templates for experiments, plans, sessions, and runs.
 - The **installation skill and interactive script** set up Codex or Claude Code and collect the existing private GitHub notebook, an optional public results repo, and the restricted Drive folder ID or URL. A local Drive for desktop path is optional.
 - The installer checks the GitHub repositories' visibility and saves settings outside the checkout. GitHub sign-in uses GitHub CLI and your Git authentication. Drive access uses your browser or Drive for desktop. Uploads and evidence retrieval use your existing Drive tools.
 
@@ -115,6 +115,13 @@ Press **Enter** at each hold to proceed, **P** to pause or resume, **S** or
 **Ctrl-C** to request Damping, or **C** to end early and request stock
 control. The output JSONL records requested and measured arm positions for
 post-replay comparison. [Physical replay workflow](skills/labbook/workflows/unitree-g1-replay.md)
+
+### Find the latest execution or next plan
+
+Ask the skill for **the last physical session**, **the last simulation session**
+or **the next plan**. It looks up actual execution times by environment and
+selects ready plans by priority. See [notebook layout and navigation](skills/labbook/workflows/notebook.md)
+for the private `plans/` and `sessions/` structure, PyYAML dependency and validation commands.
 
 ## 3. Future plan
 

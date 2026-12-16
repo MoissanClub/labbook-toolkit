@@ -1,5 +1,7 @@
 # Pre-Lab
 
+Create or update the [plan](notebook.md#record-a-plan) in `plans/`. Keep proposed work out of dated execution folders. Split independently gated tests into separate plans.
+
 Goal: maximize information gained during scarce physical robot access.
 
 Before building the test plan, refresh the configured private notebook when its checkout is clean and discover pending ideas and experiments. Prioritize items that match the available robot and are actually ready for physical validation. Separate implementation-pending from validation-ready work. Present a concise shortlist for operator selection; never start robot motion solely because a backlog item exists.
