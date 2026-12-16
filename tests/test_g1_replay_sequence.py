@@ -12,9 +12,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/labbook/scripts'))
 import g1_replay_sequence as series
+from g1_replay_monitor import SportModeReader
 
 
-@pytest.mark.parametrize('action', ['continue', 'complete', 'stop', 'stale_mode', 'changed_mode'])
+@pytest.mark.parametrize('action', ['continue', 'complete', 'stop', 'stale_mode', 'changed_mode', 'early_change', 'recovered'])
 def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
     clock = [0.0]
     def advance(dt):
@@ -54,11 +55,18 @@ def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
                                         transition_velocity_rad_s=.45, transition_acceleration_rad_s2=1.))))
     messages = []
     fired = False
-    test_mode = action in ('stale_mode', 'changed_mode')
+    test_mode = action in ('stale_mode', 'changed_mode', 'early_change', 'recovered')
+
+    def receive(submode):
+        reader.receive(SimpleNamespace(fsm_id=501, fsm_mode=submode))
+
     if test_mode:
-        mode = pytest.importorskip('g1_replay_mode', exc_type=ImportError)
-        reader = mode.SportModeReader()
-        reader.receive(mode.SportModeState_(501, 0, 0, 0.))
+        reader = SportModeReader()
+        receive(0)
+        def activate():
+            activity.append('activate')
+            reader.written(1., clock[0])
+        robot.activate = activate
     else:
         def reader():
             return series.REGULAR_STANDING
@@ -67,12 +75,15 @@ def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
         messages.append(message)
         if test_mode and message.startswith('Replay fault'):
             # A fresh update between the decision and the fault log must not overwrite the evidence.
-            reader.receive(mode.SportModeState_(501, 0, 0, 0.))
+            receive(0)
 
     def poll():
         nonlocal fired
-        if action == 'changed_mode' and messages and messages[-1].startswith('Holding the first pose'):
-            reader.receive(mode.SportModeState_(501, 1, 0, 0.))
+        if action == 'changed_mode':
+            receive(int(messages[-1].startswith('Holding the first pose')))
+        if action in ('early_change', 'recovered'):
+            # Arm weight has been requested. The first ramp starts before the change.
+            receive(int(.02 <= clock[0] and (action == 'early_change' or clock[0] < .18)))
         if not fired and messages and messages[-1].startswith('Moving to the first pose of lift'):
             fired = True
             return action
@@ -81,7 +92,7 @@ def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
     def execute():
         series.play(robot, cfg, parts, home, poll, log, lambda: activity.append('damp'),
                     announce, reader)
-    if test_mode:
+    if test_mode and action != 'recovered':
         with pytest.raises(RuntimeError, match='before starting playback'):
             execute()
         assert activity == ['connect', 'activate', 'close', 'damp']
@@ -108,6 +119,15 @@ def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
             assert snapshot['pair'] == decision['observed'] == [501, 1]
             assert snapshot['status'] == 'fresh' and snapshot['age_s'] == 0.
         assert reader() == (501, 0)
+        if action in ('early_change', 'stale_mode'):
+            alert, = [e for e in events if e['event'] == 'locomotion_mode_alert' and e['action'] == 'warning']
+            acquire, play = [e for e in events if e['event'] == 'operator_continue']
+            assert acquire['phase'] == 'acquisition' and play['phase'] == 'ready_to_replay'
+            assert alert['phase'] == 'pre_replay' and alert['sdk_weight'] == 1.
+            assert acquire['host_elapsed_s'] <= alert['sdk_write_finished_s'] < alert['host_elapsed_s']
+            assert alert['host_elapsed_s'] < play['host_elapsed_s'] <= fault['host_elapsed_s']
+            assert any('Enter while blocked requests Damping' in m for m in messages)
+            assert not any('Press Enter to replay' in m for m in messages)
         return
     if action == 'stop':
         with pytest.raises(series.EmergencyStop):
@@ -117,6 +137,9 @@ def test_three_unrelated_plans_one_acquisition(action, tmp_path, monkeypatch):
     execute()
     assert activity == ['connect', 'activate', 'release', 'close']
     events = [json.loads(line) for line in log.getvalue().splitlines()]
+    if action == 'recovered':
+        assert [e['action'] for e in events if e['event'] == 'locomotion_mode_alert'] == ['warning', 'cleared']
+        assert all(e['passed'] for e in events if e['event'] == 'locomotion_mode_decision')
     transitions = [r for r in events if r['event'] == 'transition']
     assert transitions[0]['phase'] == 'pre_replay'
     assert transitions[-1]['phase'] == 'return_home_ramp'

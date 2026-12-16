@@ -1,5 +1,7 @@
 # Capture a reproducible simulation or physical run
 
+Use the [motion trace bundle](motion-traces.md) for the durable source, command, and observation datasets.
+
 Use this workflow for executions that support an experiment, a calibration,
 or a simulation-to-hardware comparison. Keep the run record short by linking
 large or reusable artifacts through the evidence registry. Record the
@@ -68,6 +70,13 @@ or control rate. If the streams use different clocks, capture an alignment
 event or estimate the offset and uncertainty. Preserve delays, clipping,
 dropped samples, holds, and stop boundaries where relevant. Keep source,
 processed command, and observed-state streams identifiable.
+
+Measure all available robot joints during simulation and physical replay,
+even when commands target only a subset. Record both joint orders, units,
+and any unavailable or fixed coordinates. Keep base or pelvis measurements
+with the same clock and sequence identifiers. Include the effective applied
+target as well as the original trajectory value when the controller
+resamples or limits commands.
 
 For each replay sample, link the source sequence and timestamp, the host
 monotonic times when processing starts and the command and observation

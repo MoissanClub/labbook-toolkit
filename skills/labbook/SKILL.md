@@ -40,6 +40,13 @@ At the start of a development, pre-lab, or physical-lab session, after refreshin
 - Update status only from actual evidence: passing tests alone does not make hardware validation complete. If a plan is ready for coding but not physical testing, say so.
 - Keep discovery lightweight during active robot operation; do not interrupt an ongoing physical test to enumerate the backlog.
 
+## Durable motion traces
+
+Use the [motion trace bundle](workflows/motion-traces.md) for run evidence.
+Record source input, commands issued, and observed state as three independent
+time series. Capture every available joint in observed state and keep its
+joint order separate from the command order.
+
 ## Determine the mode first
 
 Classify current work as one or more of:
@@ -96,6 +103,18 @@ a named-joint trace into a reviewable offline plan. Follow the
 [hardware workflow](workflows/unitree-g1-replay.md) for the matched URDF,
 approved contract, simulation rehearsal, and one-segment execution on the
 robot host. The operator confirms the phase changes at the terminal. A local plan or passing simulation does not authorize motion.
+
+For simulation and hardware comparisons, replay the same named target set
+and capture all available joints, including joints outside that target set.
+Record the command schedule, observed state, and effective commands so
+differences in model behavior and timing can be evaluated separately.
+
+For G1 replay, inspect the background monitor's first FSM change alongside
+the first successful arm-weight write, both Enter events and the controller's
+decision. A warning marks a measurement. Only the runner requests an action.
+Keep the private `.traces` directory with the event log, including failed runs.
+Use the [simulation export workflow](workflows/unitree-g1-replay.md#export-physical-measurements-for-mujoco)
+to compare issued positions with independent observations.
 
 When designing or revising physical replay tools, use the [physical replay review guidance](workflows/physical-replay-review.md) to scope operator decisions, explain the basis of limits, and verify that the archived setup and whole-body measurements support the intended reproduction.
 

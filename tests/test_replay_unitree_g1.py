@@ -245,6 +245,7 @@ def test_mode_change_at_enter_requires_fresh_confirmation(monkeypatch):
 def test_sport_mode_reader_expires_and_closes(monkeypatch):
     import pytest
     reader = pytest.importorskip("g1_replay_mode", exc_type=ImportError)
+    import g1_replay_monitor as monitor
     from unittest.mock import Mock
 
     cfg = SimpleNamespace(domain_id=0, network_interface="test")
@@ -252,8 +253,8 @@ def test_sport_mode_reader_expires_and_closes(monkeypatch):
     monkeypatch.setattr(reader, "ChannelFactoryInitialize", factory)
     monkeypatch.setattr(reader, "ChannelSubscriber", lambda topic, schema: subscriber)
     now = 42.0
-    monkeypatch.setattr(reader.time, "monotonic", lambda: now)
-    monkeypatch.setattr(reader.time, "time_ns", lambda: 1797363851110096378)
+    monkeypatch.setattr(monitor.time, "monotonic", lambda: now)
+    monkeypatch.setattr(monitor.time, "time_ns", lambda: 1797363851110096378)
     with reader.sport_mode_reader(cfg) as read:
         factory.assert_called_once_with(0, "test")
         assert read() is None
@@ -285,14 +286,14 @@ def test_mode_decision_distinguishes_missing_and_expired_feedback(monkeypatch):
     import pytest
     from g1_replay_session import ModeLog
 
-    mode = pytest.importorskip("g1_replay_mode", exc_type=ImportError)
+    import g1_replay_monitor as mode
     clock = [30.]
     monkeypatch.setattr(mode.time, "monotonic", lambda: clock[0])
     reader = mode.SportModeReader()
     records = []
     log = ModeLog(reader, 30., lambda event, **fields: records.append(fields))
     assert log.check() is None
-    reader.receive(mode.SportModeState_(501, 0, 0, 0.))
+    reader.receive(SimpleNamespace(fsm_id=501, fsm_mode=0))
     clock[0] += .25
     assert log.check() == (501, 0)
     clock[0] += .01

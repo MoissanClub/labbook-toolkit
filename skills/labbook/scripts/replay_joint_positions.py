@@ -11,64 +11,13 @@ import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
+from uuid import uuid4
 
+from trace_bundle import open_trace_bundle
 
+from embodiment_profile import load_profile, verify_trajectory_gates
+from replay_core import ReplayTrajectory, load_reference, load_trace, model_name
 
-def load_trace(path, segment):
-    if path.suffix.lower() == ".json":
-        plan = json.loads(path.read_text())
-        segments = plan["segments"]
-        if segment is None and len(segments) == 1:
-            segment = next(iter(segments))
-        if segment not in segments:
-            raise ValueError("Select a segment: " + ", ".join(segments))
-        frames = segments[segment]
-        columns = list(frames[0]["action"]) if frames else []
-        rows = [(frame["time_s"], frame["action"]) for frame in frames]
-    else:
-        with path.open(newline="") as stream:
-            reader = csv.DictReader(stream)
-            names = reader.fieldnames or []
-            if "time_s" not in names or len(set(names)) != len(names):
-                raise ValueError("CSV requires unique columns and a time_s column.")
-            columns = [name for name in names if name not in {"segment", "sequence", "time_s"}]
-            records = list(reader)
-        if any(None in row for row in records):
-            raise ValueError("CSV rows contain extra fields.")
-        if "segment" in names:
-            segments = sorted({row["segment"] or "" for row in records})
-            if segment is None and len(segments) == 1:
-                segment = segments[0]
-            if segment not in segments:
-                raise ValueError("Select a segment: " + ", ".join(segments))
-            records = [row for row in records if row["segment"] == segment]
-        elif segment is not None:
-            raise ValueError("--segment requires a segment column or a JSON trajectory plan.")
-        rows = [(row["time_s"], {name: row[name] for name in columns}) for row in records]
-
-    if not rows or not columns or any(not name.strip() for name in columns):
-        raise ValueError("The trace needs at least one frame and one named joint.")
-    frames = []
-    for index, (timestamp, positions) in enumerate(rows, start=1):
-        if set(positions) != set(columns):
-            raise ValueError(f"Frame {index} has a different set of joints.")
-        values = tuple(float(positions[name]) for name in columns)
-        stamp = float(timestamp)
-        if not all(math.isfinite(value) for value in (stamp, *values)):
-            raise ValueError(f"Frame {index} contains a non-finite timestamp or position.")
-        if frames and stamp <= frames[-1][0]:
-            raise ValueError(f"Timestamps must increase strictly (frame {index}).")
-        frames.append((stamp, values))
-    if not math.isfinite(frames[-1][0] - frames[0][0]):
-        raise ValueError("Trace duration must be finite.")
-    return columns, frames
-
-
-def model_name(column):
-    name = column.removesuffix(".q")
-    if re.fullmatch(r"k(?:(?:Left|Right)(?:Shoulder(?:Pitch|Roll|Yaw)|Elbow|Wrist(?:Roll|Pitch|Yaw)|Hip(?:Pitch|Roll|Yaw)|Knee|Ankle(?:Pitch|Roll))|Waist(?:Pitch|Roll|Yaw))", name):
-        return re.sub(r"(?<!^)(?=[A-Z])", "_", name[1:]).lower() + "_joint"
-    return name
 
 
 def resolve_joints(mujoco, model, columns, mapping):
@@ -154,12 +103,15 @@ def physics_step(mujoco, model, data, end):
         model.opt.timestep = timestep
 
 
-def apply_targets(data, controls, positions):
-    for (actuator, gear), position in zip(controls, positions):
+def apply_targets(data, controls, positions, *, command=None, phase=None, source_sequence=None):
+    values = tuple(positions)
+    for (actuator, gear), position in zip(controls, values, strict=True):
         data.ctrl[actuator] = gear * position
+    if command:
+        command(phase, values, source_sequence)
 
 
-def transition(mujoco, model, data, joints, controls, target, args, view):
+def transition(mujoco, model, data, joints, controls, target, args, view, *, capture=None, name=None, command=None):
     """Move the position targets with a speed-limited, smooth ramp and check settling."""
     qadr = model.jnt_qposadr[joints]
     vadr = model.jnt_dofadr[joints]
@@ -174,12 +126,14 @@ def transition(mujoco, model, data, joints, controls, target, args, view):
 
     while True:
         elapsed = float(data.time) - started
+        if capture:
+            capture(name, applied=[float(data.ctrl[a]) / gear for a, gear in controls])
         ramp_done = elapsed >= duration - 1e-12
         position_error = max(abs(actual - desired) for actual, desired in zip(data.qpos[qadr], target))
         velocity = max(abs(value) for value in data.qvel[vadr])
         settled = ramp_done and position_error <= args.transition_tolerance and velocity <= args.transition_velocity_tolerance
         if settled or elapsed >= duration + args.settle_timeout - 1e-12:
-            apply_targets(data, controls, target)
+            apply_targets(data, controls, target, command=command, phase=name)
             return {
                 "settled": bool(settled),
                 "duration_s": elapsed,
@@ -196,7 +150,8 @@ def transition(mujoco, model, data, joints, controls, target, args, view):
         weight = phase**3 * (10 + phase * (-15 + 6 * phase))
         active_view = view is not None and view.is_running()
         with view.lock() if active_view else nullcontext():
-            apply_targets(data, controls, (start + weight * (end - start) for start, end in zip(origin, target)))
+            apply_targets(data, controls, (start + weight * (end - start) for start, end in zip(origin, target)),
+                          command=command, phase=name)
             physics_step(mujoco, model, data, started + elapsed + step)
         if active_view and elapsed >= next_display:
             view.sync()
@@ -207,13 +162,16 @@ def transition(mujoco, model, data, joints, controls, target, args, view):
                 delay = wall_start + (elapsed + step) / args.speed - time.monotonic()
 
 
-def replay(mujoco, model, data, addresses, frames, controls, view=None, speed=1.0):
+def replay(mujoco, model, data, addresses, frames, controls, view=None, speed=1.0,
+           *, stretch=1.0, control_period=None, capture=None, command=None):
     started = time.monotonic()
-    first = frames[0][0]
     simulation_start = float(data.time)
+    trajectory = ReplayTrajectory(frames, stretch=stretch)
+    tick = 0
     results = []
-    for index, (timestamp, positions) in enumerate(frames):
-        elapsed = timestamp - first
+    for index, (timestamp, _) in enumerate(frames):
+        elapsed = trajectory.times[index]
+        positions = trajectory.target_at(elapsed, interpolate=control_period is not None)
         if view is not None:
             delay = started + elapsed / speed - time.monotonic()
             while delay > 0 and view.is_running():
@@ -227,9 +185,24 @@ def replay(mujoco, model, data, addresses, frames, controls, view=None, speed=1.
                 data.time = elapsed
                 mujoco.mj_forward(model, data)
             else:
-                if index:
-                    physics_step(mujoco, model, data, simulation_start + elapsed)
-                apply_targets(data, controls, positions)
+                # Advance to every publisher tick, holding the last commanded
+                # target between ticks. Source frames remain observation points.
+                if control_period is not None:
+                    while tick * control_period < elapsed - 1e-12:
+                        command_time = tick * control_period
+                        physics_step(mujoco, model, data, simulation_start + command_time)
+                        apply_targets(data, controls, trajectory.target_at(command_time), command=command, phase="replay")
+                        tick += 1
+                physics_step(mujoco, model, data, simulation_start + elapsed)
+            if capture:
+                held = [float(data.ctrl[actuator]) / gear for actuator, gear in controls] if controls is not None else None
+                capture("replay", timestamp, positions, held)
+            if controls is not None:
+                aligned_tick = control_period is not None and abs(tick * control_period - elapsed) <= 1e-12
+                if control_period is None or aligned_tick or index == len(frames) - 1:
+                    apply_targets(data, controls, positions, command=command, phase="replay", source_sequence=index)
+                    if aligned_tick:
+                        tick += 1
             measured = tuple(float(value) for value in data.qpos[addresses])
             if not all(math.isfinite(value) for value in measured):
                 raise RuntimeError("MuJoCo produced non-finite joint positions.")
@@ -239,36 +212,22 @@ def replay(mujoco, model, data, addresses, frames, controls, view=None, speed=1.
     return results
 
 
-def run_phases(mujoco, model, data, joints, addresses, frames, controls, args, view):
+def run_phases(mujoco, model, data, joints, addresses, frames, controls, args, view, capture=None, command=None):
     phases = {}
+    timing = {"stretch": args.stretch, "control_period": args.control_period, "capture": capture, "command": command}
     if controls is None or args.no_transitions:
-        return replay(mujoco, model, data, addresses, frames, controls, view, args.speed), phases
+        return replay(mujoco, model, data, addresses, frames, controls, view, args.speed, **timing), phases
 
     original = tuple(data.qpos[addresses])
     phases["speed_limit"] = args.transition_speed
     phases["position_tolerance"] = args.transition_tolerance
     phases["velocity_tolerance"] = args.transition_velocity_tolerance
-    phases["pre_replay"] = transition(mujoco, model, data, joints, controls, frames[0][1], args, view)
+    phases["pre_replay"] = transition(mujoco, model, data, joints, controls, frames[0][1], args, view, capture=capture, name="pre_replay", command=command)
     results = []
     if phases["pre_replay"]["settled"]:
-        results = replay(mujoco, model, data, addresses, frames, controls, view, args.speed)
-    phases["post_replay"] = transition(mujoco, model, data, joints, controls, original, args, view)
+        results = replay(mujoco, model, data, addresses, frames, controls, view, args.speed, **timing)
+    phases["post_replay"] = transition(mujoco, model, data, joints, controls, original, args, view, capture=capture, name="post_replay", command=command)
     return results, phases
-
-
-def load_reference(path, segment, columns, frames):
-    reference_columns, reference = load_trace(path, segment)
-    if set(reference_columns) != set(columns):
-        raise ValueError("The reference and command traces must name the same joints.")
-    if len(reference) != len(frames):
-        raise ValueError("Reference frame count differs from the commands. Align and record both streams first.")
-    order = [reference_columns.index(name) for name in columns]
-    aligned = []
-    for index, ((timestamp, _), (reference_time, values)) in enumerate(zip(frames, reference), start=1):
-        if not math.isclose(timestamp, reference_time, rel_tol=0, abs_tol=1e-9):
-            raise ValueError(f"Reference timestamp differs at frame {index}. Align and record both streams first.")
-        aligned.append(tuple(values[column] for column in order))
-    return aligned
 
 
 def summarize(columns, results, frame_count, tolerance, mode, reference=None):
@@ -385,6 +344,8 @@ def write_review(path, args, report=None, results=(), failure=None, stage=None):
             lines += ["", f"Separate command-tracking peak error: {report['command_tracking']['max_abs_error']:.6g}."]
         if args.output:
             lines += ["", f"Replay samples: {args.output.name}."]
+        if getattr(args, "body_output", None):
+            lines += ["", f"Full-model joint state: {args.body_output.name}."]
         if args.report:
             lines += ["", f"Machine-readable metrics: {args.report.name}."]
     lines += ["", "## 3. What should future logging improve?", ""]
@@ -411,6 +372,37 @@ def write_review(path, args, report=None, results=(), failure=None, stage=None):
         destination.write("\n".join(lines) + "\n")
 
 
+def full_state_capture(stream, model, data, columns, *, source_start=0.0, mode="physics"):
+    if stream is None:
+        return None
+    joints = []
+    for index in range(model.njnt):
+        joints.append({
+            "name": model.joint(index).name or None,
+            "type": int(model.jnt_type[index]),
+            "qpos_start": int(model.jnt_qposadr[index]),
+            "qvel_start": int(model.jnt_dofadr[index]),
+        })
+    stream.write(json.dumps({
+        "event": "header", "backend": "mujoco", "command_joint_order": columns,
+        "joints": joints, "nq": model.nq, "nv": model.nv,
+        "observation_order": "before_corresponding_command" if mode == "physics" else "after_pose_placement",
+        "layout": "MuJoCo native qpos and qvel",
+    }) + "\n")
+    host_start = time.monotonic()
+
+    def capture(phase, source_time=None, target=None, applied=None):
+        stream.write(json.dumps({
+            "event": "sample", "phase": phase, "source_time_s": source_time,
+            "trace_time_s": source_time - source_start if source_time is not None else None,
+            "sim_time_s": float(data.time), "host_elapsed_s": time.monotonic() - host_start,
+            "requested_target": target, "applied_target": applied,
+            "qpos": data.qpos.tolist(), "qvel": data.qvel.tolist(),
+        }, allow_nan=False) + "\n")
+
+    return capture
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="MuJoCo XML with its referenced assets available")
@@ -424,6 +416,8 @@ def main():
     parser.add_argument("--mode", choices=("physics", "pose"), default="physics")
     parser.add_argument("--motor-gains", type=float, nargs=2, metavar=("KP", "KV"),
                         help="Use a MuJoCo position servo on bounded unit-gear motors")
+    parser.add_argument("--trace-dir", type=Path, help="New directory for the three durable traces")
+    parser.add_argument("--body-output", type=Path, help="Write full-model qpos and qvel as JSONL")
     parser.add_argument("--output", type=Path, help="Write a new commanded/measured CSV")
     gravity = parser.add_mutually_exclusive_group()
     gravity.add_argument("--gravity", type=float, nargs=3, metavar=("X", "Y", "Z"),
@@ -434,20 +428,34 @@ def main():
     parser.add_argument("--review", action="store_true", help="Write a reproducibility report beside the input trace")
     parser.add_argument("--learning", action="append", default=[], help="Add a reviewer observation to the review")
     parser.add_argument("--no-transitions", action="store_true", help="Initialize at the trace start for historical replay")
-    parser.add_argument("--home-position", type=Path, help="Shared labbook home for the traced hinges at start and return")
+    home_options = parser.add_mutually_exclusive_group()
+    home_options.add_argument("--home-position", type=Path, help="Shared labbook home for the traced hinges at start and return")
+    home_options.add_argument("--embodiment-profile", type=Path, help="Robot-scoped replay and home profile")
+    parser.add_argument("--profile-urdf", type=Path, help="Source URDF used to verify the embodiment profile")
     parser.add_argument("--initial-keyframe", help="Named MuJoCo keyframe for the pre-run pose and state")
     parser.add_argument("--transition-speed", type=float, default=0.25, help="Transition target rate in rad/s or m/s")
     parser.add_argument("--transition-tolerance", type=float, default=0.02, help="Transition position tolerance in joint units")
     parser.add_argument("--transition-velocity-tolerance", type=float, default=0.02,
                         help="Transition velocity tolerance in joint units per second")
     parser.add_argument("--settle-timeout", type=float, default=5.0, help="Physics seconds to settle after each ramp")
+    parser.add_argument("--stretch", type=float, default=1.0, help="Scale replay duration independently of viewer speed")
+    parser.add_argument("--control-period", type=float,
+                        help="Interpolate targets at this nominal publisher period (seconds); physics mode only")
     args = parser.parse_args()
+    if not math.isfinite(args.stretch) or args.stretch < 1:
+        parser.error("--stretch must be finite and at least 1.")
+    if args.control_period is not None and (
+        args.mode != "physics" or not math.isfinite(args.control_period) or args.control_period <= 0
+    ):
+        parser.error("--control-period must be finite and positive and requires physics mode.")
     transition_limits = (
         args.transition_speed, args.transition_tolerance, args.transition_velocity_tolerance, args.settle_timeout
     )
     if not all(math.isfinite(value) and value > 0 for value in transition_limits):
         parser.error("Transition speed, tolerances, and settling timeout must be finite and positive.")
-    if args.home_position and (args.initial_keyframe or args.no_transitions or args.mode != "physics"):
+    if bool(args.embodiment_profile) != bool(args.profile_urdf):
+        parser.error("--embodiment-profile and --profile-urdf must be supplied together.")
+    if (args.home_position or args.embodiment_profile) and (args.initial_keyframe or args.no_transitions or args.mode != "physics"):
         parser.error("--home-position requires physics transitions and supplies their starting pose.")
     if args.initial_keyframe and (args.mode != "physics" or args.no_transitions):
         parser.error("--initial-keyframe requires physics replay with transitions.")
@@ -466,8 +474,11 @@ def main():
             review_path = args.trace.with_name(suffix + ".md")
             output = args.output or review_path.with_suffix(".csv")
             report_path = args.report or review_path.with_suffix(".json")
-            if not any(path.exists() or path.is_symlink() for path in (review_path, output, report_path) if path not in (args.output, args.report)):
-                args.output, args.report = output, report_path
+            body_path = args.body_output or review_path.with_suffix(".body.jsonl")
+            explicit = (args.output, args.report, args.body_output)
+            if not any(path.exists() or path.is_symlink() for path in (review_path, output, report_path, body_path)
+                       if path not in explicit):
+                args.output, args.report, args.body_output = output, report_path, body_path
                 break
             attempt += 1
     if (args.gravity is not None and not all(map(math.isfinite, args.gravity))) or (
@@ -482,7 +493,7 @@ def main():
         parser.error("--reference-segment requires --reference.")
     if args.reference and (args.reference.suffix.lower() != ".csv" or args.mode != "physics"):
         parser.error("--reference requires an observed-position CSV and physics mode.")
-    paths = [path.resolve() for path in (args.output, args.report, review_path) if path is not None]
+    paths = [path.resolve() for path in (args.output, args.report, args.body_output, review_path) if path is not None]
     if len(set(paths)) != len(paths) or any(path.exists() for path in paths):
         parser.error("Output and report must be distinct new files.")
     if args.motor_gains:
@@ -494,6 +505,10 @@ def main():
     stage = "trace loading"
     try:
         columns, frames = load_trace(args.trace, args.segment)
+        profile = None
+        if args.embodiment_profile:
+            profile, profile_sha, args.home_position = load_profile(args.embodiment_profile, args.profile_urdf)
+            verify_trajectory_gates(ReplayTrajectory(frames, stretch=args.stretch), profile["gates"])
         reference = None
         if args.reference:
             stage = "reference alignment"
@@ -523,7 +538,14 @@ def main():
             from home_position import load_home_position
 
             home, home_sha = load_home_position(args.home_position)
-            for joint, address in zip(joints, addresses, strict=True):
+            home_joints = list(joints)
+            if profile:
+                home_joints.extend(
+                    joint for joint in range(model.njnt)
+                    if joint not in joints and model.joint(joint).name in home["joint_positions_rad"]
+                )
+            for joint in home_joints:
+                address = int(model.jnt_qposadr[joint])
                 name = model.joint(joint).name
                 if model.jnt_type[joint] != mujoco.mjtJoint.mjJNT_HINGE or name not in home["joint_positions_rad"]:
                     raise ValueError(f"No angular home position for model joint {name}.")
@@ -546,13 +568,53 @@ def main():
             data.qpos[addresses] = frames[0][1]
         mujoco.mj_forward(model, data)
         stage = "physics replay"
-        if args.viewer:
-            from mujoco import viewer
+        stream = args.body_output.open("x", buffering=1) if args.body_output else nullcontext()
+        trace_dir = args.trace_dir or (
+            args.output.with_suffix(".traces") if args.output else
+            Path.cwd() / f"{args.trace.stem}-{uuid4().hex[:8]}.traces"
+        )
+        layout = [
+            {"name": model.joint(i).name, "type": int(model.jnt_type[i]),
+             "qpos_start": int(model.jnt_qposadr[i]), "qvel_start": int(model.jnt_dofadr[i])}
+            for i in range(model.njnt)
+        ]
+        metadata = {
+            "backend": "mujoco", "mode": args.mode, "stretch": args.stretch,
+            "source_path": str(args.trace), "model_path": str(args.model),
+            "source_joint_order": columns, "command_joint_order": columns,
+            "observed_joint_layout": layout, "state_layout": "MuJoCo native qpos and qvel",
+            "observation_order": "before_corresponding_command" if controls else "after_pose_placement",
+        }
+        print(f"Motion traces: {trace_dir}", file=sys.stderr)
+        with stream as body_log, open_trace_bundle(trace_dir, clock_id="simulation", metadata=metadata) as bundle:
+            bundle.replay_source(frames, clock_id="original_trace")
+            compatibility_capture = full_state_capture(
+                body_log, model, data, columns, source_start=frames[0][0], mode=args.mode
+            )
+            start_sim = float(data.time)
+            start_host = time.monotonic()
 
-            with viewer.launch_passive(model, data) as view:
-                results, phases = run_phases(mujoco, model, data, joints, addresses, frames, controls, args, view)
-        else:
-            results, phases = run_phases(mujoco, model, data, joints, addresses, frames, controls, args, None)
+            def capture(phase, source_time=None, target=None, applied=None):
+                bundle.write("observed_trace", float(data.time) - start_sim, phase=phase,
+                             source_time_s=source_time, host_elapsed_s=time.monotonic() - start_host,
+                             qpos=data.qpos.tolist(), qvel=data.qvel.tolist())
+                if compatibility_capture:
+                    compatibility_capture(phase, source_time, target, applied)
+
+            def command(phase, values, source_sequence):
+                bundle.write("command_trace", float(data.time) - start_sim, phase=phase,
+                             source_sequence=source_sequence, mode="position_target", joint_targets=values)
+
+            if args.viewer:
+                from mujoco import viewer
+
+                viewer_context = viewer.launch_passive(model, data)
+            else:
+                viewer_context = nullcontext()
+            with viewer_context as view:
+                results, phases = run_phases(
+                    mujoco, model, data, joints, addresses, frames, controls, args, view, capture, command
+                )
         stage = "result export"
         if args.output:
             with args.output.open("x", newline="") as output:
@@ -568,6 +630,13 @@ def main():
         if phases:
             report["transitions"] = phases
         report["replay_schedule"] = "source_time" if args.mode == "physics" else "direct_pose"
+        report["target_interpolation"] = "linear" if args.control_period is not None else "sample_hold"
+        report["control_period_s"] = args.control_period
+        report["stretch"] = args.stretch
+        if profile:
+            report["embodiment_profile"] = {"sha256": profile_sha, "gates": profile["gates"]}
+        report["trace_bundle"] = str(trace_dir)
+        report["full_state_log"] = str(args.body_output) if args.body_output else None
         report["inputs"] = {
             "model": str(args.model),
             "trace": str(args.trace),

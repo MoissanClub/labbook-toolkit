@@ -1,5 +1,7 @@
 # Physical Unitree G1-29 arm replay
 
+Use the [motion trace bundle](motion-traces.md) for the durable source, command, and observation datasets.
+
 The tool prepares one recorded joint trajectory for the reviewed G1-29
 Arm SDK. The saved joint targets drive the arms directly. The SDK owns
 bounded joint control and release. Review the plan and rehearse the
@@ -168,6 +170,14 @@ Every sampled phase writes the 29 body motor positions (`body_measured_rad`), ve
 
 Use the URDF digest in the log header when replaying measured joint positions. A full-body pose replay can show leg and waist movement and pelvis orientation. Global root translation, ground contacts and finger positions are outside this measurement set. Historical arm-only replay logs retain their original coverage.
 
+## Select a reusable embodiment profile
+
+Pass `--embodiment-profile /path/to/embodiment/g1_29dof/profile.json` in place of
+`--home-position` when generating a template, reviewing, rehearsing, checking, or
+running a replay. Keep the same profile across those steps. Its digest is part of
+the contract scope. The template proposes the profile ceilings and pins the
+Damping helper digest. It starts unreviewed.
+
 ## Run one trace by file path
 
 The operator entry points accept a combined CSV (`source_time_s` and 14 named
@@ -210,6 +220,82 @@ bash replay-physical.sh --all --enable-motion
 bash replay-simulation.sh --remaining
 bash replay-physical.sh --remaining --enable-motion
 ```
+
+### Distinguish a warning from a replay decision
+
+Both physical runners start the read-only monitor automatically. Its background
+thread prints changes in the FSM pair, freshness and requested arm weight.
+The controller logs changes and announces warnings at its next update, including
+during the approach, first-pose hold, pause, playback and return. No keyboard
+input is needed to see a change. The reader keeps transient changes between
+controller updates. `monitor_overflow` means that some events were lost.
+
+- The first Enter requests acquisition. The controller checks for fresh
+  `501/0` before activation. Both Enter events use `operator_continue` with
+  distinct phases, `acquisition` and `ready_to_replay`.
+- `arm_weight_written` records a successful local write at weight zero or one.
+  `locomotion_mode_change` records when the host observed a new pair or
+  freshness status. When available these records include the latest 29-joint
+  and pelvis snapshot with its independent receipt time.
+- `locomotion_mode_alert` records a warning or recovery. An alert by itself
+  sends no commands. A change to `501/1` does not prove that the robot stepped
+  or that the authority request caused the change.
+- Ordered replay still requires fresh `501/0` before each approach and again
+  on the playback Enter. A failed active gate ends the sequence and requests
+  Damping. While blocked, the prompt explains this consequence. C requests
+  normal return and S requests emergency Damping. A single trace retains its
+  acquisition gate and reports changes after activation as warnings.
+- Use `fsm.received_host_s` for the receipt and `host_elapsed_s` for log time.
+  The decision snapshot records what the controller actually evaluated.
+  The SDK watchdog and joint guards remain active independently.
+
+### Export physical measurements for MuJoCo
+
+Keep the private event log and matching `*.traces/` folder together. The file
+launcher copies the folder into the archive beside the compressed log. Keep
+the raw measurements in private evidence storage. Store a reference and
+checksum in the labbook for large bundles.
+
+The writer records original plan frames per segment, successful SDK writes
+(including the disabled handshake, hold and handoff), and every delivered
+LowState callback from connection to shutdown. SDK arm commands include
+targets, velocity, gains, feedforward torque and weight. Feedback includes all
+29 body joint positions, velocities, estimated torques, pelvis IMU, tick and
+the latest independently timed FSM. Inspect `trace_manifest.json` for clocks,
+joint orders, sample counts, maximum host gaps, file checksums, and known gaps.
+Drops before the subscriber cannot always be detected. A failed run retains
+an incomplete bundle. Recording faults invalidate the export.
+
+SDK rehearsals save `scene.mjb`, the pre-step integration state in `scene.json`,
+and simulation time, qpos and qvel at feedback. The SDK adapter populates only
+the arm feedback slots in rehearsal. Use the recorded MuJoCo state to inspect
+other model coordinates. The hardware launcher references its rehearsal when
+available. A legacy rehearsal may lack a scene. Preserve the URDF, associated
+assets, support geometry, payload and firmware information separately when
+needed. World translation, foot contacts and the stock controller's internal
+state are unavailable through this recorder.
+
+For an offline position comparison, select a zero-based segment and specify
+the largest feedback interpolation interval acceptable for the experiment.
+Here 20 ms is an example. Run from the toolkit scripts directory.
+
+```sh
+python3 export_g1_replay.py /private/run.traces /private/aligned --segment-index 0 --max-gap-s 0.020
+python3 replay_joint_positions.py --model /private/matched-scene.xml --trace /private/aligned/commands.csv --reference /private/aligned/observed.csv --no-transitions --review
+```
+
+The exporter uses full-weight playback packets, includes pauses within that
+interval, and interpolates measured arm positions at host send times. It rejects
+extrapolation, excessive feedback gaps and checksum failures. `alignment.json`
+preserves the last full measurement at or before the first command. The
+position-only example initializes at the first target and uses the supplied
+scene's actuators. It does not restore the measured base state, emulate
+firmware, apply packet gains or feedforward, or compensate transport delay.
+Use the original packet and feedback streams for those investigations.
+
+When deploying updated code, refresh the reviewed runner fingerprints in the
+host configuration and repeat the matching rehearsal. The launcher checks
+configured hashes and includes the monitor and recorder in rehearsal identity.
 
 ### Inspect locomotion feedback in the replay log
 

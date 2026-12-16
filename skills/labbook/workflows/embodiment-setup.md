@@ -16,3 +16,11 @@ For G1-29, record the following qualifications. Use the original measurement or 
 Record each operator confirmation with its original wording or flags, reviewer, scope and evidence. Keep approvals for gains, payload, motion limits or a hold tied to the exact configuration that was reviewed. A project can reuse the hardware evidence and check whether its own motion fits that scope. Live pose, mode, support, clearance and control ownership still require a current check. Preserve a failed test or a partial review as such. Date measurements and signatures from the source when available and label reconstructed times.
 
 For the PC2 guided review, the launcher writes the exact signed receipt into the serial’s private review directory after a successful review. A repeat archives the same bytes idempotently. Reference relevant receipt hashes and test evidence from the setup record. The record supports discovery and reproduction; the runner enforces its own gates.
+
+## Reusable replay profile
+
+Store run-independent inputs in the private labbook at
+`embodiment/<robot-model>/`. Keep the profile JSON beside a `home_position/` directory.
+Put measured home records, setup-specific gate ceilings, and the emergency
+procedure there. Use separate profiles when units or approved setups differ.
+The G1 replay tool binds the selected profile to the run-specific contract.

@@ -1,0 +1,29 @@
+# Motion trace bundles
+
+Use the three motion datasets as the durable run record. Store the bundle
+with the run and link it from the session evidence. The shared Python writer
+is `scripts/trace_bundle.py`.
+
+| File | Contents |
+| --- | --- |
+| `source_input.jsonl` | Original input samples, including a source clock ID and timestamp when available. A replay archives its original joint-position input here. |
+| `command_trace.jsonl` | Commands issued at the MuJoCo actuator boundary or handed to the G1 SDK transport, with the commanded joint order in the manifest. |
+| `observed_trace.jsonl` | Measured state. MuJoCo preserves full-model `qpos` and `qvel` with joint addresses. G1 preserves the 29 body positions, velocities and estimated torques plus pelvis orientation. |
+| `trace_manifest.json` | Schema version, clock, origin, joint layout, backend and capture status. |
+
+`elapsed_s` means seconds since run start on the manifest clock. Use
+simulation time for MuJoCo and monotonic elapsed time on hardware. G1
+observations currently use host feedback receipt time and preserve the
+device tick separately. The SDK rehearsal uses host-monotonic scheduling.
+
+Each stream has its own sequence and sample rate. Preserve archived source
+timestamps in their original clock. For archived replay input, run
+`elapsed_s` is null because a source frame may be interpolated, skipped, or
+reused during the new run. Where a command maps directly to a source frame,
+record the source sequence. CSV comparisons and the legacy replay event log
+are still available for analysis. A MuJoCo pose preview has observations and
+an empty actuator command stream.
+
+The replayers create a bundle by default. Use `--trace-dir` to choose its
+path. Use a new directory for each attempt. A manifest marked `closed`
+means writing finished, and the replay outcome is recorded separately.

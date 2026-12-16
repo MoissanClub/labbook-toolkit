@@ -13,9 +13,11 @@ from contextlib import nullcontext
 import numpy as np
 
 import replay_unitree_g1 as runner
+from g1_replay_capture import capture_replay, save_scene
+from g1_replay_monitor import sample_feedback
 from g1_replay_session import (
     CompleteReplay, EmergencyStop, HOME_TOLERANCE, REGULAR_STANDING, HandoffTransport,
-    ModeLog, PelvisTiltDiagnostics, body_measurement, controlled_release, phase_bounds,
+    ModeLog, PelvisTiltDiagnostics, controlled_release, phase_bounds,
     validate_motion_limits, validate_path, wait_regular,
 )
 from g1_replay_voice import RobotAnnouncements
@@ -66,33 +68,16 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
 
     def send(phase, target, trace_time=None):
         nonlocal hold_target
+        mode_log.update(phase)
         hold_target = target.copy()
         command_started = time.monotonic() - begin
         robot.send(dict(zip(keys, target.tolist(), strict=True)))
-        with robot.lock:
-            state = robot.observation()
-            observed_at = time.monotonic() - begin
-            tick = robot.tick
-            body = body_measurement(robot.state)
-            received_at = robot.state_at - begin
-            roll, pitch = robot.state.imu_state.rpy[:2]
-            weight = robot.transport.last_active_weight
-            applied = robot.previous.tolist()
-            timing = {}
-            if getattr(robot.transport, "last_write_finished", None) is not None:
-                timing = {"sdk_write_count": robot.transport.write_count,
-                          "sdk_last_write_started_s": robot.transport.last_write_started - begin,
-                          "sdk_last_write_finished_s": robot.transport.last_write_finished - begin}
-        q = np.array([state[k] for k in keys])
-        dq = np.array([state[k] for k in dq_keys])
-        record(
-            "sample", phase=phase, trace_time_s=trace_time, fsm=mode_log.snapshot(),
-            host_command_started_s=command_started, host_observation_read_s=observed_at,
-            target=target.tolist(), measured=q.tolist(), measured_velocity=dq.tolist(),
-            robot_tick=tick, pelvis_roll_rad=float(roll), pelvis_pitch_rad=float(pitch),
-            last_sdk_command=applied, sdk_weight=weight, host_state_received_s=received_at, **body, **timing,
-            measured_torque=[state[k.removesuffix(".q") + ".tau"] for k in keys],
-        )
+        if mode_log.capture is not None:
+            mode_log.capture.source_time = trace_time
+        q, dq, sample = sample_feedback(robot, keys, dq_keys, begin)
+        fsm = mode_log.snapshot()
+        record("sample", phase=phase, trace_time_s=trace_time, fsm=fsm,
+               host_command_started_s=command_started, target=target.tolist(), **sample)
         return q, dq
 
     def replay_clock():
@@ -128,6 +113,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
             time.sleep(cfg.period_s)
 
     def phase(name, message):
+        mode_log.update(name)
         announce(message)
         record("phase", phase=name)
 
@@ -209,7 +195,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
             time.sleep(cfg.period_s)
 
     def checkpoint(name, target, message):
-        announce(message)
+        announce(mode_log.prompt(name, message))
         record("checkpoint", phase=name, target=target.tolist())
         while controls(name) != "continue":
             send(name, target)
@@ -232,6 +218,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
 
     signal.signal(signal.SIGTERM, interrupt)
     try:
+        mode_log.attach(robot, announce, ordered=True)
         announce("Controls: P to pause or resume. S or Control C for Damping. C to complete and return to stock control.")
         controls("readiness check")
         wait_regular(mode_log.check, controls, record, announce)
@@ -243,6 +230,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
                      "Check the full path and return home. Press Enter to acquire arm control.")
             while mode_log.check("await_acquisition") == REGULAR_STANDING:
                 if controls("readiness check") == "continue":
+                    record("operator_continue", phase="acquisition")
                     break
                 time.sleep(0.05)
             else:
@@ -252,14 +240,18 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
                 record("locomotion_mode_at_acquisition", observed=REGULAR_STANDING, gesture_count=len(members),
                        policy="retain arm control until final standing-home handoff")
                 break
+        mode_log.update("activating")
         robot.activate()
         activated = True
         initial = robot.initial.copy()
         hold_target = initial.copy()
         record("acquired", measured=initial.tolist())
+        mode_log.update("acquired")
         validate_acquisition(initial)
         try:
             for index, member in enumerate(members):
+                if mode_log.capture is not None:
+                    mode_log.capture.segment = index
                 motion_limits = member.contract["motion_limits"]
                 positions = member.positions
                 bounds = member.contract["arm_sdk"]
@@ -333,6 +325,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
                 record("damping_command_completed")
         finally:
             signal.signal(signal.SIGTERM, previous_handler)
+            mode_log.update(quiet=True)
 
     if close_error is not None:
         raise RuntimeError(close_error)
@@ -360,6 +353,7 @@ def shared_setup(contract):
 
 
 def execute(members, output, manifest, simulated):
+    trace_dir = output.with_suffix('.traces')
     first = members[0]
     params = first.params
     revision = first.contract['replay_scope']['sdk_revision']
@@ -380,6 +374,7 @@ def execute(members, output, manifest, simulated):
         class StandingSimulation(validation['SimulationTransport']):
             def _run(self, callback):
                 self.sim.reset(self.sim.scatter_arm(home))
+                save_scene(self.sim, trace_dir)
                 super()._run(callback)
         transport = StandingSimulation(params['urdf'])
         mode = nullcontext(lambda: REGULAR_STANDING)
@@ -400,7 +395,13 @@ def execute(members, output, manifest, simulated):
     joints = sorted(g1_arm_sdk.G1_29_JointIndex, key=lambda joint: joint.value)
     if [j.value for j in joints] != list(range(29)):
         raise ValueError('Expected all 29 body feedback slots in order.')
-    with output.open('x', buffering=1) as log:
+    sources = [(m.label, m.times / m.stretch, m.positions) for m in members]
+    with (output.open('x', buffering=1) as log,
+          capture_replay(trace_dir, urdf=params['urdf'], contracts=[m.contract for m in members],
+                         keys=runner.ARM_KEYS, body_keys=[j.name+'.q' for j in joints], simulated=simulated,
+                         weight_slot=g1_arm_sdk.WEIGHT_SLOT, sources=sources, event_log=output.name,
+                         metadata=dict(sequence_sha256=manifest['sequence_sha256'], rehearsal=manifest.get('rehearsal'))) as capture):
+        robot.transport.capture = capture
         environment = dict(python=sys.version, platform=platform.platform(), numpy=np.__version__,
                            sdk_revision=revision, host=platform.node())
         if simulated:

@@ -236,7 +236,8 @@ def verify_rehearsal(entry, cache, root, draft, plan_hash, duration):
             if rec['simulation_contract_sha256'] != sim_hash:
                 raise ValueError('Simulation setup differs beyond the documented local lease.')
             actual = sim_hash
-    return verify_log(log, plan_hash, actual, duration)
+    verify_log(log, plan_hash, actual, duration)
+    return log
 
 
 def verify_review_settings(draft, receipt):
@@ -252,6 +253,43 @@ def verify_review_settings(draft, receipt):
             raise ValueError('Reviewed Damping helper differs from the rehearsed setup.')
 
 
+def rehearsal_reference(log, root):
+    """Identify the verified log and any matching scene, including legacy log-only runs."""
+    base = log.with_suffix("") if log.suffix == ".gz" else log
+    directory = base.with_suffix(".traces")
+    result = dict(log=os.path.relpath(log, root), log_sha256=sha(log), scene=None)
+    manifest = directory / "trace_manifest.json"
+    if manifest.is_file():
+        data = document(manifest)
+        if data["status"] != "closed" or data["backend"] != "arm_sdk_rehearsal":
+            raise ValueError("Rehearsal measurement bundle did not close normally.")
+        for name in ("scene.json", "scene.mjb"):
+            if sha(directory / name) != data["sha256"][name]:
+                raise ValueError("Rehearsal scene checksum mismatch.")
+        result["scene"] = dict(manifest=os.path.relpath(manifest, root), sha256=sha(manifest))
+    return result
+
+
+def replay_engines(config):
+    engines = dict(config["runner_sha256"])
+    for name in ("g1_replay_monitor.py", "g1_replay_capture.py", "trace_bundle.py",
+                 "replay_core.py", "embodiment_profile.py"):
+        engines.setdefault(name, sha(TOOLS / name))
+    return engines
+
+
+def archive_measurements(log, directory):
+    source = log.with_suffix(".traces")
+    dest = directory / source.name
+    if not source.is_dir() or source.resolve() == dest.resolve():
+        return
+    shutil.copytree(source, dest)
+    for item in source.iterdir():
+        if sha(item) != sha(dest / item.name):
+            raise OSError(f"Measurement archive mismatch: {item.name}")
+    print(f"Saved measurements {dest}", flush=True)
+
+
 def persist(log, directory):
     directory.mkdir(parents=True, exist_ok=True)
     dest = directory / (log.name+'.gz')
@@ -264,6 +302,7 @@ def persist(log, directory):
             if stream_hash(check) != sha(log):
                 raise OSError('Trace archive verification failed.')
         temp.replace(dest)
+        archive_measurements(log, directory)
     finally:
         temp.unlink(missing_ok=True)
     return dest
@@ -277,6 +316,9 @@ def run(args, *, verify_only=False, host_lock_held=False):
     for name, digest in config['runner_sha256'].items():
         if sha(TOOLS / name) != digest:
             raise ValueError('Installed replay engine differs from the configured source fingerprint.')
+    # Include the monitor in rehearsal identity and archived sources, even for
+    # older configs. An explicitly pinned monitor was verified in the loop above.
+    config['runner_sha256'] = replay_engines(config)
     trace = args.trace.resolve(strict=True)
     if args.backend == 'simulation' and trace.name.lower().endswith(('.jsonl', '.jsonl.gz')):
         renderer = config['pose_renderer']
@@ -347,7 +389,7 @@ def run(args, *, verify_only=False, host_lock_held=False):
         if review.get('decision') == 'accepted' and (args.check or not receipt.is_file()):
             print('Accepted command-rate exception compared with the previous setup:')
             show_peaks(label, stretch, review['peaks'])
-        verify_rehearsal(entry, cache, root, draft, plan_hash, duration)
+        rehearsal_log = verify_rehearsal(entry, cache, root, draft, plan_hash, duration)
         if receipt.is_file():
             verify_review_settings(setup, document(receipt))
         if verify_only:
@@ -409,7 +451,8 @@ def run(args, *, verify_only=False, host_lock_held=False):
             else:
                 # Route the existing phase callbacks to the robot. Keep the pinned control engine intact.
                 with RobotAnnouncements(label) as speaker, patch.object(runner, 'EnglishAnnouncements', return_value=speaker):
-                    runner.execute(SimpleNamespace(**params, mode='execute', output=log))
+                    runner.execute(SimpleNamespace(**params, mode='execute', output=log,
+                                                   rehearsal=rehearsal_reference(rehearsal_log, root)))
         finally:
             if log.is_file():
                 archive_path = persist(log, archive_root)
@@ -419,6 +462,10 @@ def run(args, *, verify_only=False, host_lock_held=False):
                               home_sha256=sha(params['home_position']), runner_sha256=config['runner_sha256'],
                               launcher_sha256=launcher_sha, sdk_revision=scope['sdk_revision'],
                               archive=archive_path.name, raw_sha256=sha(log))
+                manifest = archive_root / log.with_suffix('.traces').name / 'trace_manifest.json'
+                if manifest.is_file():
+                    record.update(measurement_manifest=str(manifest.relative_to(archive_root)),
+                                  measurement_manifest_sha256=sha(manifest))
                 if args.backend == 'physical':
                     record['announcements'] = dict(backend='Unitree G1 AudioClient', language='English',
                                                    speaker_id=1, module_sha256=sha(TOOLS / 'g1_replay_voice.py'))
@@ -557,7 +604,8 @@ def play_sequence(members, config, root, simulated, *, check_only=False):
     descriptors = [dict(label=m.label, source_sha256=m.source_sha, plan_sha256=m.plan_sha256,
                         draft_sha256=sha(m.draft), stretch=m.stretch, first_rad=m.positions[0].tolist(),
                         duration_s=m.duration) for m in members]
-    spec = dict(segments=descriptors, runner_sha256=config['runner_sha256'],
+    engines = replay_engines(config)
+    spec = dict(segments=descriptors, runner_sha256=engines,
                 sequence_engine_sha256=sha(TOOLS/'g1_replay_sequence.py'),
                 launcher_sha256=sha(Path(__file__)), home_sha256=sha(members[0].params['home_position']),
                 policy='one acquisition; bounded ramp to next first pose; final standing-home handoff')
@@ -580,7 +628,7 @@ def play_sequence(members, config, root, simulated, *, check_only=False):
     else:
         write_json(receipt, dict(passed=False))
     # Preserve the control code and inputs needed to reconstruct this series from its archive.
-    sources = {name: TOOLS / name for name in (*config['runner_sha256'], 'g1_replay_sequence.py',
+    sources = {name: TOOLS / name for name in (*engines, 'g1_replay_sequence.py',
                'g1_trace_replay.py', 'g1_replay_voice.py', 'g1_replay_rates.py')}
     sources['robot.urdf'] = members[0].params['urdf']
     for m in members:
@@ -597,6 +645,8 @@ def play_sequence(members, config, root, simulated, *, check_only=False):
             raise ValueError(f'Sequence source snapshot mismatch: {name}')
     manifest = dict(spec=spec, sequence_sha256=identity, plans=[document(m.params['plan']) for m in members],
                     contracts=[m.contract for m in members], home=document(members[0].params['home_position']))
+    if not simulated:
+        manifest['rehearsal'] = rehearsal_reference(reference, root)
     tag = 'simulation' if simulated else 'hardware'
     stamp = time.time_ns()
     log = root / config['output'] / f'sequence.{tag}.{stamp}.jsonl'

@@ -14,6 +14,10 @@ import termios
 import time
 import tty
 
+from g1_replay_monitor import SportModeReader, body_measurement, describe, sample_feedback
+
+from replay_core import ReplayTrajectory
+
 
 class CompleteReplay(Exception):
     """End this run with the stock-controller release path."""
@@ -85,17 +89,6 @@ HANDOFF = {
 }
 
 
-def body_measurement(state):
-    """Copy the 29 body motor slots from one LowState, excluding the arm weight slot."""
-    motors = state.motor_state[:29]
-    return {
-        "body_measured_rad": [m.q for m in motors],
-        "body_measured_velocity_rad_s": [m.dq for m in motors],
-        "body_estimated_torque_nm": [m.tau_est for m in motors],
-        "pelvis_quaternion_wxyz": list(state.imu_state.quaternion),
-    }
-
-
 class PelvisTiltDiagnostics:
     """Attach the triggering IMU sample to a tilt fault from the pinned SDK."""
 
@@ -143,6 +136,8 @@ class HandoffTransport:
         self.weight_slot = weight_slot
         self.compact_feedback = compact_feedback
         self.write_count = 0
+        self.monitor = None
+        self.capture = None
         self.last_write_started = self.last_write_finished = None
         # Requested/last active weight are accessed under the SDK publisher lock.
         self.fade_started = None
@@ -150,9 +145,15 @@ class HandoffTransport:
         self.last_active_weight = None
 
     def connect(self, config, callback):
-        if self.compact_feedback:
+        if self.compact_feedback or self.monitor is not None or self.capture is not None:
             def receive(message):
-                callback(ReplayState.from_message(message))
+                received = time.monotonic()
+                state = ReplayState.from_message(message)
+                if self.monitor is not None:
+                    self.monitor.feedback(state, received)
+                if self.capture is not None:
+                    self.capture.observation(state, message.imu_state, received, getattr(self.transport, "sim", None))
+                callback(state if self.compact_feedback else message)
             self.transport.connect(config, receive)
         else:
             self.transport.connect(config, callback)
@@ -161,7 +162,15 @@ class HandoffTransport:
         self.transport.enable_writer()
 
     def wait_ready(self, disabled_command):
+        started = time.monotonic()
         self.transport.wait_ready(disabled_command)
+        self._sent(disabled_command, started, time.monotonic())
+
+    def _sent(self, command, started, finished):
+        if self.monitor is not None:
+            self.monitor.written(command.motor_cmd[self.weight_slot].q, finished)
+        if self.capture is not None:
+            self.capture.packet(command, started, finished, getattr(self.transport, "sim", None))
 
     def write(self, command):
         slot = command.motor_cmd[self.weight_slot]
@@ -178,6 +187,7 @@ class HandoffTransport:
         self.last_write_finished = time.monotonic()
         self.last_write_started = started
         self.write_count += 1
+        self._sent(command, started, self.last_write_finished)
         if active_packet:
             self.last_active_weight = slot.q
             if fade_step == len(self.weight_writes):
@@ -295,13 +305,80 @@ def controlled_release(robot, cfg, keys, send, poll, record, announce, home=None
 
 
 class ModeLog:
-    """Record the exact snapshot used at each gate, independent of joint feedback."""
+    """Replay-side alert policy. Only explicit gates decide whether to proceed."""
 
     def __init__(self, reader, begin, record):
         self.reader = reader
         self.begin = begin
         self.record = record
         self.last_decision = None
+        self.monitor = reader if isinstance(reader, SportModeReader) else None
+        self.warning = None
+        self.capture_warned = False
+        self.capture = None
+        self.phase = "readiness"
+
+    def attach(self, robot, announce, *, ordered=False):
+        self.announce = announce
+        self.ordered = ordered
+        self.capture = getattr(getattr(robot, "transport", None), "capture", None)
+        if self.capture is not None:
+            self.capture.bind(self.begin, self.snapshot)
+        if self.monitor is not None:
+            self.monitor.start(self.begin)
+            robot.transport.monitor = self.monitor
+
+    def update(self, phase=None, *, quiet=False):
+        """Run on the controller thread, without blocking the SDK callback."""
+        if phase is not None and phase != self.phase:
+            self.phase = phase
+            if self.capture is not None:
+                self.capture.phase = phase
+                self.capture.source_time = None
+            if self.monitor is not None:
+                self.monitor.phase(phase)
+        if self.capture is not None and self.capture.error is not None and not self.capture_warned:
+            self.capture_warned = True
+            self.record("measurement_error", phase=self.phase, detail=self.capture.error)
+            if not quiet:
+                self.announce("Warning. Replay measurements are incomplete.")
+        if self.monitor is None:
+            return
+        events, dropped = self.monitor.drain()
+        if dropped:
+            self.record("monitor_overflow", dropped=dropped, phase=self.phase)
+        for event, fields in events:
+            self.record(event, **fields)
+            if event != "locomotion_mode_change" or fields["phase"] in (
+                    "readiness", "await_acquisition", "acquisition"):
+                continue
+            fsm = fields["fsm"]
+            if fsm["status"] == "fresh" and fsm["pair"] == REGULAR_STANDING:
+                if self.warning is None:
+                    continue
+                self.warning = None
+                message = "Fresh FSM 501/0 restored."
+                if self.ordered and self.phase == "ready_to_replay":
+                    message += " Press Enter to recheck and replay."
+                action = "cleared"
+            else:
+                self.warning = fsm
+                message = f"Warning during {fields['phase'].replace('_', ' ')}. FSM {describe(fsm)}."
+                if self.ordered and fields["phase"] in ("activating", "pre_replay", "between_traces", "ready_to_replay"):
+                    message += " Playback requires fresh 501/0."
+                if self.ordered and fields["phase"] == "ready_to_replay":
+                    message += " Enter while blocked requests Damping. C returns home."
+                action = "warning"
+            self.record("locomotion_mode_alert", action=action, message=message, **fields)
+            if not quiet:
+                self.announce(message)
+
+    def prompt(self, phase, message):
+        self.update(phase)
+        if self.ordered and phase == "ready_to_replay" and self.warning is not None:
+            return (f"Holding the first pose. FSM {describe(self.warning)}. Playback blocked. "
+                    "Enter while blocked requests Damping. C returns home.")
+        return message
 
     def snapshot(self):
         if hasattr(self.reader, "snapshot"):
@@ -311,6 +388,7 @@ class ModeLog:
                     received_host_s=None, received_unix_ns=None, age_s=None, max_age_s=None)
 
     def check(self, phase="readiness"):
+        self.update(phase)
         fsm = self.snapshot()
         observed = fsm["pair"] if fsm["status"] in ("fresh", "synthetic") else None
         self.last_decision = dict(phase=phase, fsm=fsm, observed=observed, required=REGULAR_STANDING,
@@ -339,8 +417,12 @@ def wait_regular(read_mode, controls, record, announce):
 
 
 def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, stage="replay",
-        *, read_mode, home=None, motion_limits=None):
+        *, read_mode, home=None, motion_limits=None, trajectory=None):
     import numpy as np
+
+    input_is_stretched = trajectory is None
+    if input_is_stretched:
+        trajectory = ReplayTrajectory(list(zip(times, positions, strict=True)))
 
     home = np.asarray(HANDOFF["home_target_rad"] if home is None else home)
     dq_keys = tuple(key.removesuffix(".q") + ".dq" for key in keys)
@@ -359,33 +441,16 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
 
     def send(phase, target, trace_time=None):
         nonlocal hold_target
+        mode_log.update(phase)
         hold_target = target.copy()
         command_started = time.monotonic() - begin
         robot.send(dict(zip(keys, target.tolist(), strict=True)))
-        with robot.lock:
-            state = robot.observation()
-            observed_at = time.monotonic() - begin
-            tick = robot.tick
-            body = body_measurement(robot.state)
-            received_at = robot.state_at - begin
-            roll, pitch = robot.state.imu_state.rpy[:2]
-            weight = robot.transport.last_active_weight
-            applied = robot.previous.tolist()
-            timing = {}
-            if getattr(robot.transport, "last_write_finished", None) is not None:
-                timing = {"sdk_write_count": robot.transport.write_count,
-                          "sdk_last_write_started_s": robot.transport.last_write_started - begin,
-                          "sdk_last_write_finished_s": robot.transport.last_write_finished - begin}
-        q = np.array([state[k] for k in keys])
-        dq = np.array([state[k] for k in dq_keys])
-        record(
-            "sample", phase=phase, trace_time_s=trace_time, fsm=mode_log.snapshot(),
-            host_command_started_s=command_started, host_observation_read_s=observed_at,
-            target=target.tolist(), measured=q.tolist(), measured_velocity=dq.tolist(),
-            robot_tick=tick, pelvis_roll_rad=float(roll), pelvis_pitch_rad=float(pitch),
-            last_sdk_command=applied, sdk_weight=weight, host_state_received_s=received_at, **body, **timing,
-            measured_torque=[state[k.removesuffix(".q") + ".tau"] for k in keys],
-        )
+        if mode_log.capture is not None:
+            mode_log.capture.source_time = trace_time
+        q, dq, sample = sample_feedback(robot, keys, dq_keys, begin)
+        fsm = mode_log.snapshot()
+        record("sample", phase=phase, trace_time_s=trace_time, fsm=fsm,
+               host_command_started_s=command_started, target=target.tolist(), **sample)
         return q, dq
 
     def replay_clock():
@@ -421,6 +486,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
             time.sleep(cfg.period_s)
 
     def phase(name, message):
+        mode_log.update(name)
         announce(message)
         record("phase", phase=name)
 
@@ -502,7 +568,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
             time.sleep(cfg.period_s)
 
     def checkpoint(name, target, message):
-        announce(message)
+        announce(mode_log.prompt(name, message))
         record("checkpoint", phase=name, target=target.tolist())
         while controls(name) != "continue":
             send(name, target)
@@ -527,6 +593,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
 
     signal.signal(signal.SIGTERM, interrupt)
     try:
+        mode_log.attach(robot, announce)
         announce("Controls: P to pause or resume. S or Control C for Damping. C to complete and return to stock control.")
         controls("readiness check")
         wait_regular(mode_log.check, controls, record, announce)
@@ -537,6 +604,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
             announce("Regular mode confirmed. Check the clear return path to home. Press Enter to acquire arm control at the current measured pose.")
             while mode_log.check("await_acquisition") == REGULAR_STANDING:
                 if controls("readiness check") == "continue":
+                    record("operator_continue", phase="acquisition")
                     break
                 time.sleep(0.05)
             else:
@@ -545,11 +613,13 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
             if mode_log.check("acquisition") == REGULAR_STANDING:
                 record("locomotion_mode_at_acquisition", observed=REGULAR_STANDING)
                 break
+        mode_log.update("activating")
         robot.activate()
         activated = True
         initial = robot.initial.copy()
         hold_target = initial.copy()
         record("acquired", measured=initial.tolist())
+        mode_log.update("acquired")
         validate_acquisition(initial)
         try:
             if stage == "hold":
@@ -571,10 +641,10 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
                     started = replay_clock()
                     while True:
                         controls("replay")
-                        elapsed = min(replay_clock() - started, times[-1])
-                        target = np.array([np.interp(elapsed, times, values) for values in positions.T])
-                        send("replay", target, elapsed / stretch)
-                        if elapsed >= times[-1]:
+                        elapsed = min(replay_clock() - started, trajectory.duration)
+                        target = np.asarray(trajectory.target_at(elapsed))
+                        send("replay", target, elapsed / stretch if input_is_stretched else trajectory.source_elapsed(elapsed))
+                        if elapsed >= trajectory.duration:
                             break
                         time.sleep(cfg.period_s)
                     settle("replay_settle", positions[-1])
@@ -620,6 +690,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
                 record("damping_command_completed")
         finally:
             signal.signal(signal.SIGTERM, previous_handler)
+            mode_log.update(quiet=True)
 
     if close_error is not None:
         raise RuntimeError(close_error)

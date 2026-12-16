@@ -134,3 +134,7 @@ Evaluate reproducibility **per claim**, revise capture **per project**, and prom
 Google Drive is the initial evidence store. A future S3 integration can provide automated upload and versioned object references if volume or retention needs warrant it. A byte-for-byte migration should preserve artifact IDs and checksums while changing the storage references.
 
 Licensed under MIT.
+
+## Embodiment profiles
+
+Store per-robot measured homes, emergency procedures, and replay ceilings in the private labbook. [Profile layout and G1 usage](embodiment/README.md)

@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import nullcontext
-import csv
 import hashlib
 import json
 import math
@@ -13,9 +12,11 @@ import runpy
 import sys
 import xml.etree.ElementTree as ET
 
+from g1_replay_capture import capture_replay, save_scene
+from embodiment_profile import load_profile, verify_trajectory_gates
 from g1_replay_review import review_setup, save_review
 from home_position import load_home_position
-from replay_joint_positions import model_name
+from replay_core import ReplayTrajectory, load_combined_trace, model_name
 from g1_replay_session import (
     HANDOFF, HOME_TIMEOUT, HOME_TOLERANCE, REGULAR_STANDING, EmergencyStop, EnglishAnnouncements,
     HandoffTransport, PelvisTiltDiagnostics, keyboard, run, speech_program, validate_motion_limits, validate_path, wait_regular,
@@ -57,28 +58,7 @@ def checked_values(mapping):
 def trace_data(path):
     if path.suffix.lower() != ".csv":
         raise ValueError("Prepare expects a combined simulation trace CSV.")
-    with path.open(newline="") as stream:
-        reader = csv.DictReader(stream)
-        fieldnames = reader.fieldnames or []
-        required = {SOURCE_CLOCK, *(f"{POSITION_STREAM}:{key}" for key in ARM_KEYS)}
-        missing = sorted(required.difference(fieldnames))
-        if missing:
-            raise ValueError(
-                "Combined trace must contain source_time_s and all published_observed arm joints; "
-                f"missing: {', '.join(missing)}"
-            )
-        if len(fieldnames) != len(set(fieldnames)):
-            raise ValueError("CSV column names must be unique.")
-        rows = list(reader)
-    if not rows:
-        raise ValueError("Empty combined CSV.")
-    frames = [
-        (
-            float(row[SOURCE_CLOCK]),
-            checked_values({key: row[f"{POSITION_STREAM}:{key}"] for key in ARM_KEYS}),
-        )
-        for row in rows
-    ]
+    frames = load_combined_trace(path, POSITION_STREAM, ARM_KEYS)
     return frames, frames[0][1]
 
 
@@ -227,14 +207,76 @@ def damping_action(contract, path):
     return damp
 
 
+G1_MAX_GATES = {
+    "max_velocity": "command_speed_rad_s",
+    "max_acceleration": "command_acceleration_rad_s2",
+    "max_measured_velocity": "observed_speed_rad_s",
+    "max_tracking_error": "tracking_error_rad",
+    "max_tilt_rad": "pelvis_tilt_rad",
+    "max_displacement": "acquisition_displacement_rad",
+    "max_state_age_s": "feedback_age_s",
+    "command_timeout_s": "command_timeout_s",
+    "max_integration_step_s": "integration_step_s",
+    "max_feedforward": "gravity_feedforward_nm",
+}
+G1_MOTION_GATES = {
+    "trace_displacement_rad": "trace_displacement_rad",
+    "trace_tracking_margin_rad": "trace_tracking_margin_rad",
+    "transition_velocity_rad_s": "transition_speed_rad_s",
+    "transition_acceleration_rad_s2": "transition_acceleration_rad_s2",
+}
+
+
+def check_embodiment_contract(profile, contract, stage):
+    if contract.get("robot_serial") != profile["robot_serial"]:
+        raise ValueError("Contract and embodiment profile identify different robots.")
+    sdk = contract["arm_sdk"]
+    gates = profile["gates"]
+    if sdk["period_s"] != gates["command_period_s"]:
+        raise ValueError("Contract publisher period differs from embodiment profile.")
+    for key, gate in G1_MAX_GATES.items():
+        value = sdk.get(key)
+        if key == "max_integration_step_s" and value is None:
+            value = sdk["period_s"]
+        upper = gates[gate]
+        if type(upper) not in (float, int) or not math.isfinite(upper) or not 0 < value <= upper:
+            raise ValueError(f"Contract {key} exceeds embodiment gate {gate}.")
+    for key, gate, within in (
+        ("lower", "joint_lower_rad", lambda value, bound: value >= bound),
+        ("upper", "joint_upper_rad", lambda value, bound: value <= bound),
+        ("torque_limits", "joint_torque_nm", lambda value, bound: value <= bound),
+    ):
+        if not all(within(value, bound) for value, bound in zip(sdk[key], gates[gate], strict=True)):
+            raise ValueError(f"Contract {key} exceeds the embodiment joint envelope.")
+    if stage != "hold":
+        limits = contract["motion_limits"]
+        for key, gate in G1_MOTION_GATES.items():
+            value = limits.get(key, limits["trace_displacement_rad"] if key == "trace_tracking_margin_rad" else None)
+            if value is None or not 0 < value <= gates[gate]:
+                raise ValueError(f"Contract {key} exceeds embodiment gate {gate}.")
+    if contract.get("emergency_damping", {}).get("sha256") != profile["emergency_state"]["executable_sha256"]:
+        raise ValueError("Contract Damping executable differs from embodiment profile.")
+
+
 def execute(args):
     raw = args.plan.read_bytes()
     plan = json.loads(raw)
     times, _, positions = check_plan(plan, args.label, args.urdf)
+    source = (args.label, times, positions)
+    profile = None
+    home_path = args.home_position
+    if getattr(args, "embodiment_profile", None):
+        profile, profile_sha, home_path = load_profile(args.embodiment_profile, args.urdf)
+        if profile["embodiment"] != "g1_29" or profile["emergency_state"]["name"] != "Damping":
+            raise ValueError("This adapter requires a G1-29 profile with a Damping procedure.")
     revision = SDK_REVISION
+    if profile and "sdk_revision" in profile:
+        revision = profile["sdk_revision"]
+        if revision not in (SDK_REVISION, TIMED_SDK_REVISION):
+            raise ValueError("Embodiment profile identifies an unsupported SDK revision.")
     if args.stage in ("static", "replay") and args.mode != "template":
         candidate = json.loads(args.contract.read_bytes()).get("replay_scope", {}).get("sdk_revision")
-        if candidate == TIMED_SDK_REVISION:
+        if profile is None and candidate == TIMED_SDK_REVISION:
             revision = candidate
     sdk = verify_checkout(args.sdk_checkout, revision, SDK_FILES)
     sys.path.insert(0, str(sdk / "src"))
@@ -251,8 +293,8 @@ def execute(args):
     validation = runpy.run_path(str(sdk / SDK_FILES[1]))
     handoff = HANDOFF
     reference = None
-    if args.home_position:
-        reference, home_sha = load_home_position(args.home_position)
+    if home_path:
+        reference, home_sha = load_home_position(home_path)
         body_names = {model_name(f"{joint.name}.q") for joint in g1_arm_sdk.G1_29_JointIndex}
         if (reference["embodiment"] != "g1_29" or reference["urdf_sha256"] != digest(args.urdf.read_bytes())
                 or set(reference["joint_positions_rad"]) != body_names):
@@ -262,6 +304,8 @@ def execute(args):
     home = np.asarray(handoff["home_target_rad"])
     scope = {"stage": args.stage, "label": args.label, "stretch": args.stretch, "sdk_revision": revision,
              "normal_handoff": handoff}
+    if profile:
+        scope["embodiment_profile_sha256"] = profile_sha
     if args.stage != "hold":
         scope["transitions"] = {"start": "live_acquisition", "first_target": "first_trace_sample",
                                 "return": "bounded_ramp_to_home_then_settle",
@@ -280,6 +324,16 @@ def execute(args):
             arm["max_displacement"] = max(hi - lo for hi, lo in zip(arm["upper"], arm["lower"], strict=True))
         draft.update(replay_scope=scope, replay_plan_sha256=digest(raw),
                      emergency_damping={"reviewed": False, "sha256": ""})
+        if profile:
+            gates = profile["gates"]
+            arm = draft["arm_sdk"]
+            arm.update({key: gates[gate] for key, gate in G1_MAX_GATES.items()})
+            arm.update(period_s=gates["command_period_s"], lower=gates["joint_lower_rad"],
+                       upper=gates["joint_upper_rad"], torque_limits=gates["joint_torque_nm"])
+            if args.stage != "hold":
+                draft["motion_limits"].update({key: gates[gate] for key, gate in G1_MOTION_GATES.items()})
+            draft["emergency_damping"]["sha256"] = profile["emergency_state"]["executable_sha256"]
+            check_embodiment_contract(profile, draft, args.stage)
         with args.output.open("x") as stream:
             json.dump(draft, stream, indent=2)
         print(f"Wrote unreviewed {args.stage} contract template to {args.output}")
@@ -296,6 +350,8 @@ def execute(args):
         raise ValueError("The reviewed contract must identify this exact URDF by SHA-256.")
     if reference and contract.get("robot_serial") != reference["robot_serial"]:
         raise ValueError("Home position and contract identify different robots.")
+    if profile:
+        check_embodiment_contract(profile, contract, args.stage)
     if contract.get("replay_scope") != scope:
         raise ValueError("Contract must match the stage, segment, stretch, SDK revision and selected handoff home.")
     if args.mode != "check" and (args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir()):
@@ -316,8 +372,11 @@ def execute(args):
         cfg.expected_mode_machine = 0
     if args.stage != "replay":
         times, positions = times[:1], positions[:1]
-    times = np.asarray(times) * args.stretch
-    points = np.asarray(positions)
+    trajectory = ReplayTrajectory(list(zip(times, positions, strict=True)), stretch=args.stretch)
+    if profile and args.stage == "replay":
+        verify_trajectory_gates(trajectory, profile["gates"])
+    times = np.asarray(trajectory.times)
+    points = np.asarray(trajectory.targets)
     if not np.isfinite(times).all() or (args.stage != "hold" and (np.any(points < cfg.lower) or np.any(points > cfg.upper))):
         raise ValueError("Replay exceeds reviewed timing or joint limits.")
     validate_path(cfg, home if args.stage == "hold" else points, home)
@@ -351,7 +410,15 @@ def execute(args):
         print(f"Offline contract and plan checks passed for {args.stage}. Live readiness pending.")
         return
     announce = EnglishAnnouncements(voice)
-    with keyboard() as poll, args.output.open("x", buffering=1) as log:
+    trace_dir = getattr(args, "trace_dir", None) or args.output.with_suffix(".traces")
+    slots = {f"{joint.name}.q": int(joint.value) for joint in body_joints}
+    print(f"Motion traces: {trace_dir}", flush=True)
+    with (keyboard() as poll, args.output.open("x", buffering=1) as log,
+          capture_replay(trace_dir, urdf=args.urdf, contracts=[contract], keys=ARM_KEYS,
+                         body_keys=list(slots), simulated=simulated, weight_slot=g1_arm_sdk.WEIGHT_SLOT,
+                         sources=[source], event_log=args.output.name,
+                         metadata=dict(plan_sha256=digest(raw), contract_sha256=digest(contract_raw),
+                                       stretch=args.stretch)) as capture):
         log.write(json.dumps({
             "event": "header", "plan_sha256": digest(raw), "contract_sha256": digest(contract_raw),
             "label": args.label, "stretch": args.stretch, "joint_order": ARM_KEYS,
@@ -362,25 +429,27 @@ def execute(args):
             "source_clock": plan["provenance"]["source_clock"],
             "observation_order": plan["provenance"]["observation_order"],
             "backend": "simulation" if simulated else "hardware",
+            "target_interpolation": "linear",
             "damping_command_sha256": None if simulated else contract["emergency_damping"]["sha256"],
         }) + "\n")
-        if simulated and reference:
+        if simulated:
             # Seed before the first feedback sample and before the simulated stock
             # controller records its initial holding target.
             class StandingSimulation(validation["SimulationTransport"]):
                 def _run(self, callback):
-                    self.sim.reset(self.sim.scatter_arm(home))
+                    if reference:
+                        self.sim.reset(self.sim.scatter_arm(home))
+                    save_scene(self.sim, trace_dir)
                     super()._run(callback)
 
             transport = StandingSimulation(args.urdf)
-        elif simulated:
-            transport = validation["SimulationTransport"](args.urdf)
         else:
             transport = g1_arm_sdk.ArmSDKTransport()
         class ReplayArmSDK(PelvisTiltDiagnostics, g1_arm_sdk.G1ArmSDK):
             """Run the pinned SDK guards and preserve the IMU sample on a tilt fault."""
 
         transport = HandoffTransport(transport, g1_arm_sdk.WEIGHT_SLOT, compact_feedback=revision == TIMED_SDK_REVISION)
+        transport.capture = capture
         robot = ReplayArmSDK(cfg, transport=transport)
         if simulated:
             mode_reader = nullcontext(lambda: REGULAR_STANDING)
@@ -390,7 +459,8 @@ def execute(args):
             mode_reader = sport_mode_reader(cfg)
         with mode_reader as read_mode:
             run(robot, cfg, ARM_KEYS, times, points, poll, log, damp, announce,
-                args.stretch, args.stage, read_mode=read_mode, home=home, motion_limits=motion_limits)
+                args.stretch, args.stage, read_mode=read_mode, home=home, motion_limits=motion_limits,
+                trajectory=trajectory)
 
 
 def check_mode(args):
@@ -427,11 +497,15 @@ def main():
         if name != "check":
             mode.add_argument("--output", type=Path, required=True, help="A new output file")
         if name != "prepare":
-            mode.add_argument("--home-position", type=Path, help="Shared labbook home-position JSON")
+            home = mode.add_mutually_exclusive_group()
+            home.add_argument("--home-position", type=Path, help="Shared labbook home-position JSON")
+            home.add_argument("--embodiment-profile", type=Path, help="Robot-scoped replay and home profile")
             mode.add_argument("--plan", type=Path, required=True)
             mode.add_argument("--sdk-checkout", type=Path, required=True)
             mode.add_argument("--stage", choices=("hold", "static", "replay"), required=True)
             mode.add_argument("--stretch", type=float, default=5.0, help="Duration multiplier (default 5; fastest 1)")
+        if name in ("rehearse", "execute"):
+            mode.add_argument("--trace-dir", type=Path, help="New directory for the three durable traces")
         if name in ("review", "check", "rehearse", "execute"):
             mode.add_argument("--contract", type=Path, required=True)
         if name in ("review", "check", "execute"):

@@ -1,5 +1,7 @@
 # Joint replay in MuJoCo
 
+Use the [motion trace bundle](motion-traces.md) for the durable source, command, and observation datasets.
+
 Use this tool to compare a time series of joint positions with a MuJoCo
 simulation driven by the same series. In the default physics mode, the
 recorded positions go straight to joint position actuators. Replay uses
@@ -14,6 +16,31 @@ input sample, reproduce that schedule in the original backend using
 the saved joint commands. Compare the original-schedule result and
 source-time result independently. Use the source-time result for a
 hardware comparison on that schedule.
+
+## Match the G1 replay inputs
+
+For G1 simulation-to-hardware comparisons, prefer the G1 script's
+`rehearse` and `execute` commands. They use the same trajectory planner,
+arm SDK checks, phase and handback logic, 29-joint measurement fields,
+and requested target calculation, with simulation and hardware transports.
+The physics model and live feedback still affect the joint response.
+[Physical replay workflow](unitree-g1-replay.md)
+
+The standalone MuJoCo runner shares trace decoding and target
+interpolation. Pass the same prepared trajectory-plan JSON, segment and
+`--stretch` to both tools. Use `--control-period` to sample the shared
+linear target function on a nominal publisher grid. Omitting the period
+preserves the original source-frame sample-and-hold preview. The standalone
+runner uses its scene's dynamics and position actuators. It does not
+reproduce the G1 SDK servo or live publisher timing.
+
+`--review` saves a `*.body.jsonl` beside the trace. Use `--body-output`
+to capture full-model state on an ordinary run. The log includes every
+model joint's position and velocity, including joints outside the replay
+target set, with the MuJoCo state layout and actual simulation time.
+During replay it also records the requested reference target and the
+previously applied target at the observation. Keep the commanded and
+measured joint sets distinct in the run record.
 
 ## Approach and return
 
