@@ -59,7 +59,7 @@ controller waits for operator input.
 
 ```mermaid
 flowchart LR
-    L["rt/lowstate"] --> M["Feedback snapshot"]
+    L["rt/lowstate"] --> M["G1Measurement.receive"]
     S["rt/sportmodestate"] --> R["SportModeReader"]
     M --> R
     M --> W["ReplayCapture"]
@@ -74,7 +74,7 @@ flowchart LR
 
 | Responsibility | Owner | What to inspect |
 | --- | --- | --- |
-| Acquire feedback | G1 measurement layer, described below | Robot tick, receipt time, 29 joint positions, velocities and estimated torques, pelvis orientation and optional IMU vectors |
+| Acquire feedback | [g1_measurement.py](g1_measurement.py) | Robot tick, receipt time, 29 joint positions, velocities and estimated torques, pelvis orientation and optional IMU vectors |
 | Subscribe to locomotion state | [g1_replay_mode.py](g1_replay_mode.py) | DDS subscription and the `fsm_id`, `fsm_mode` pair |
 | Monitor changes | [g1_replay_monitor.py](g1_replay_monitor.py) | `SportModeReader` tracks transitions, missing or stale feedback and arm-weight writes. Its display thread can report changes while control is waiting. |
 | Record evidence | [g1_replay_capture.py](g1_replay_capture.py) | `ReplayCapture` queues observations and issued packets. A separate writer thread serializes them. |
@@ -85,20 +85,21 @@ determine the freshness of a control decision. Check for `monitor_overflow`,
 `capture_error` and an incomplete manifest before drawing conclusions from
 missing events or samples.
 
-### Identify the measurement implementation in your checkout
+### Where to add a measurement
 
-- **Published baseline at `d98864b`.** `HandoffTransport.connect` in
-  [g1_replay_session.py](g1_replay_session.py) snapshots the SDK message.
-  The monitor extracts body measurements. The recorder also copies gyroscope
-  and accelerometer vectors directly from the incoming IMU when available.
-- **Shared measurement refactor.** Check for `g1_measurement.py` in this
-  directory. In checkouts containing it, `G1Measurement.receive` creates one
-  immutable `Observation` per LowState packet. The monitor, writer and timed
-  SDK use that sample. The legacy SDK retains its raw callback type.
-  `subscribe_lowstate` supports a subscriber-only diagnostic without an arm
-  publisher. Add sensor decoding here so all consumers get the same fields.
+[`G1Measurement.receive`](g1_measurement.py) creates one immutable
+`Observation` per LowState packet. The monitor, writer and timed SDK use that
+sample. The legacy SDK retains its raw callback type. For a new sensor, copy
+its values while the packet is valid and expose the fields on the observation.
+Test both present and missing data. For example, the recorder preserves the
+gyroscope and accelerometer vectors when the IMU supplies them. An absent
+vector cannot establish zero motion.
 
-In the shared implementation, match a monitor event to its body sample by
+For a subscriber-only diagnostic, use `subscribe_lowstate` after DDS
+initialization and close the subscriber before draining the writer. This
+path needs no arm publisher.
+
+Match a monitor event to its body sample by
 `observation_id` within the run. Several packets can share a robot tick.
 Older logs can lack this ID. Compare receipt times and ticks, and report
 ambiguity when those fields cannot identify a unique packet.

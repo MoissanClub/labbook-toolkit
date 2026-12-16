@@ -221,6 +221,34 @@ bash replay-simulation.sh --remaining
 bash replay-physical.sh --remaining --enable-motion
 ```
 
+### Shared G1 measurements
+
+Use [G1Measurement](../scripts/g1_measurement.py) once per LowState stream.
+The timed SDK controller, monitor and trace writer share an immutable sample.
+The older SDK still receives its original message for compatibility. Its
+controller logs can lack a sample ID. Use the tick and receipt time for those
+logs and preserve any ambiguity.
+
+- Each received packet gets a run-local `observation_id`. Join alerts to
+  `observed_trace.jsonl` with that ID. The same robot tick can repeat across
+  packets. The host receipt time is independent of controller polling.
+- Record all 29 body positions, velocities and estimated torques, pelvis
+  orientation (wxyz and roll, pitch, yaw), tick and mode bytes. The optional
+  `gyroscope` and `accelerometer` fields preserve SDK vectors when supplied.
+  Missing keys mean unavailable. Check coverage before making IMU claims.
+- The observed FSM snapshot carries the separate sport-state receipt time
+  and age. An alert can contain a newer FSM pair than the attached body's
+  observation. Preserve both. Gate decisions take a fresh snapshot.
+- SDK simulation also stores simulation time, qpos and qvel. The fixed-base
+  rehearsal can have placeholder motor slots. Use simulator state to assess
+  joint motion and retain the recorded scope limitations.
+
+For a passive diagnostic, initialize the sport reader, start the recorder,
+then use `subscribe_lowstate` with a `G1Measurement` instance. Close the
+subscriber before draining the recorder. The measurement path has no
+publisher. Keep the same three streams, leaving absent input and command
+streams empty. The controller alone applies replay gates and stop actions.
+
 ### Distinguish a warning from a replay decision
 
 Both physical runners start the read-only monitor automatically. Its background
@@ -295,7 +323,7 @@ Use the original packet and feedback streams for those investigations.
 
 When deploying updated code, refresh the reviewed runner fingerprints in the
 host configuration and repeat the matching rehearsal. The launcher checks
-configured hashes and includes the monitor and recorder in rehearsal identity.
+configured hashes and includes measurement, monitor and recorder code in rehearsal identity.
 
 ### Inspect locomotion feedback in the replay log
 

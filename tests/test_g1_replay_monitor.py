@@ -158,7 +158,7 @@ def test_fault_drains_writer_and_keeps_partial_capture(tmp_path):
         with capture_replay(folder, urdf=urdf, contracts=[contract], sources=[], keys=ARM_KEYS,
                             body_keys=[str(i) for i in range(15)]+list(ARM_KEYS), simulated=False,
                             weight_slot=29, event_log="fault.jsonl", metadata={}) as recorder:
-            recorder.bind(0., lambda: {})
+            recorder.bind(0.)
             recorder._put("command_trace", .01, {"arm_weight": 0.})
             recorder._put("command_trace", .02, {"arm_weight": float("nan")})
             raise RuntimeError("control fault")

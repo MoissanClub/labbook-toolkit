@@ -109,6 +109,12 @@ and capture all available joints, including joints outside that target set.
 Record the command schedule, observed state, and effective commands so
 differences in model behavior and timing can be evaluated separately.
 
+Use [G1 measurement](scripts/g1_measurement.py) for LowState feedback in
+SDK replay, simulation rehearsal and read-only diagnostics. Keep sensor decoding
+there so monitors, traces and diagnostics share one sample. Check the
+[measurement fields and clocks](workflows/unitree-g1-replay.md#shared-g1-measurements)
+before aligning observations and mode changes.
+
 For G1 replay, inspect the background monitor's first FSM change alongside
 the first successful arm-weight write, both Enter events and the controller's
 decision. A warning marks a measurement. Only the runner requests an action.

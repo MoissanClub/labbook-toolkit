@@ -522,7 +522,7 @@ def test_pelvis_fault_records_original_guard_sample_and_preserves_other_faults()
         if text.startswith("Pelvis"):
             assert arm.fault_context == {
                 "reason": "pelvis_tilt", "robot_tick": 189, "pelvis_roll_rad": -.031,
-                "pelvis_pitch_rad": .052, "limit_rad": .05, "body_measured_rad": list(range(29)),
+                "pelvis_pitch_rad": .052, "pelvis_yaw_rad": .4, "limit_rad": .05, "body_measured_rad": list(range(29)),
                 "body_measured_velocity_rad_s": [-i for i in range(29)], "body_estimated_torque_nm": [i/2 for i in range(29)],
                 "pelvis_quaternion_wxyz": [1., 0., 0., 0.],
             }

@@ -272,7 +272,7 @@ def rehearsal_reference(log, root):
 
 def replay_engines(config):
     engines = dict(config["runner_sha256"])
-    for name in ("g1_replay_monitor.py", "g1_replay_capture.py", "trace_bundle.py",
+    for name in ("g1_measurement.py", "g1_replay_monitor.py", "g1_replay_capture.py", "trace_bundle.py",
                  "replay_core.py", "embodiment_profile.py"):
         engines.setdefault(name, sha(TOOLS / name))
     return engines

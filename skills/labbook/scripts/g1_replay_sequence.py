@@ -14,7 +14,7 @@ import numpy as np
 
 import replay_unitree_g1 as runner
 from g1_replay_capture import capture_replay, save_scene
-from g1_replay_monitor import sample_feedback
+from g1_measurement import measured_positions, sample_feedback
 from g1_replay_session import (
     CompleteReplay, EmergencyStop, HOME_TOLERANCE, REGULAR_STANDING, HandoffTransport,
     ModeLog, PelvisTiltDiagnostics, controlled_release, phase_bounds,
@@ -61,10 +61,6 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
         log.write(json.dumps({"event": event, "segment_index": index, "label": member.label, "host_elapsed_s": time.monotonic() - begin, **fields}) + "\n")
 
     mode_log = ModeLog(read_mode, begin, record)
-
-    def observe():
-        state = robot.observation()
-        return np.array([state[k] for k in keys]), np.array([state[k] for k in dq_keys])
 
     def send(phase, target, trace_time=None):
         nonlocal hold_target
@@ -225,7 +221,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
         robot.connect()
         while True:
             wait_regular(mode_log.check, controls, record, announce)
-            validate_acquisition(observe()[0])
+            validate_acquisition(measured_positions(robot, keys))
             announce(f"Ready for {len(members)} gestures. Arms stay under replay control between gestures. "
                      "Check the full path and return home. Press Enter to acquire arm control.")
             while mode_log.check("await_acquisition") == REGULAR_STANDING:
@@ -235,7 +231,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
                 time.sleep(0.05)
             else:
                 continue
-            validate_acquisition(observe()[0])
+            validate_acquisition(measured_positions(robot, keys))
             if mode_log.check("acquisition") == REGULAR_STANDING:
                 record("locomotion_mode_at_acquisition", observed=REGULAR_STANDING, gesture_count=len(members),
                        policy="retain arm control until final standing-home handoff")
@@ -259,7 +255,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
                 if mode_log.check(phase_name) != REGULAR_STANDING:
                     raise ModeRejection(member.display_name, mode_log.last_decision)
                 phase(phase_name, f"Moving to the first pose of {member.display_name}.")
-                ramp(phase_name, observe()[0], positions[0])
+                ramp(phase_name, measured_positions(robot, keys), positions[0])
                 settle(phase_name, positions[0])
                 set_motion_bounds("trace", positions[0], positions[0], motion_limits["trace_displacement_rad"],
                                   bounds["max_velocity"], bounds["max_acceleration"])
@@ -287,7 +283,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
             record("operator_complete")
 
         phase("return_home_ramp", "Moving to the reviewed standing home pose.")
-        ramp("return_home_ramp", observe()[0], home)
+        ramp("return_home_ramp", measured_positions(robot, keys), home)
         controlled_release(robot, cfg, keys, send, poll, record, announce, home)
     except CompleteReplay:
         early_complete = True

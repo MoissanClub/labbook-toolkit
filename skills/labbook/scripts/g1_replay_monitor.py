@@ -4,46 +4,7 @@ from collections import deque
 from threading import Condition, Thread
 import time
 
-
-def body_measurement(state):
-    """Copy the 29 body motor slots from one LowState, excluding the arm weight slot."""
-    motors = state.motor_state[:29]
-    if len(motors) != 29:
-        raise ValueError("G1 feedback is missing body motor slots.")
-    return {
-        "body_measured_rad": [m.q for m in motors],
-        "body_measured_velocity_rad_s": [m.dq for m in motors],
-        "body_estimated_torque_nm": [m.tau_est for m in motors],
-        "pelvis_quaternion_wxyz": list(state.imu_state.quaternion),
-    }
-
-
-def sample_feedback(robot, keys, dq_keys, begin):
-    """One coherent SDK read for both runners, with separate feedback and read clocks."""
-    import numpy as np
-
-    with robot.lock:
-        state = robot.observation()
-        observed_at = time.monotonic() - begin
-        tick = robot.tick
-        body = body_measurement(robot.state)
-        received_at = robot.state_at - begin
-        roll, pitch = robot.state.imu_state.rpy[:2]
-        weight = robot.transport.last_active_weight
-        applied = robot.previous.tolist()
-        timing = {}
-        if getattr(robot.transport, "last_write_finished", None) is not None:
-            timing = {"sdk_write_count": robot.transport.write_count,
-                      "sdk_last_write_started_s": robot.transport.last_write_started - begin,
-                      "sdk_last_write_finished_s": robot.transport.last_write_finished - begin}
-    q = np.array([state[k] for k in keys])
-    dq = np.array([state[k] for k in dq_keys])
-    sample = dict(host_observation_read_s=observed_at, host_state_received_s=received_at,
-                  measured=q.tolist(), measured_velocity=dq.tolist(), robot_tick=tick,
-                  pelvis_roll_rad=float(roll), pelvis_pitch_rad=float(pitch),
-                  last_sdk_command=applied, sdk_weight=weight, **body, **timing,
-                  measured_torque=[state[k.removesuffix(".q") + ".tau"] for k in keys])
-    return q, dq, sample
+from g1_measurement import ModeSample, mode_fields
 
 
 def describe(fsm):
@@ -97,10 +58,10 @@ class SportModeReader:
         with self._condition:
             self._phase = name
 
-    def feedback(self, state, received):
+    def feedback(self, observation):
         # Retain an immutable LowState reference. Copy vectors only on the log thread.
         with self._condition:
-            self._feedback = (state, received)
+            self._feedback = observation
 
     def written(self, weight, finished):
         """Successful local writes are evidence of requests, not robot acceptance."""
@@ -112,23 +73,17 @@ class SportModeReader:
 
     def receive(self, sample):
         with self._condition:
-            now = time.monotonic()
+            measurement = ModeSample.read(sample)
+            now = measurement.received
             # Preserve expiry even if the worker was delayed across a packet gap.
             if self.latest is not None:
                 self._observe(now)
-            self.latest = (now, time.time_ns(), (sample.fsm_id, sample.fsm_mode))
+            self.latest = measurement
             self._observe(now)
+            return measurement
 
     def _snapshot(self, now, begin):
-        if self.latest is None:
-            received = unix_ns = pair = age = None
-            status = "missing"
-        else:
-            stamp, unix_ns, pair = self.latest
-            received, age = stamp - begin, now - stamp
-            status = "fresh" if age <= self.max_age_s else "stale"
-        return dict(pair=pair, status=status, received_host_s=received, received_unix_ns=unix_ns,
-                    read_host_s=now - begin, age_s=age, max_age_s=self.max_age_s)
+        return mode_fields(self.latest, now, begin, self.max_age_s)
 
     def _enqueue(self, event, fsm):
         fields = dict(phase=self._phase, fsm=fsm, sdk_weight=self._weight,
@@ -179,16 +134,18 @@ class SportModeReader:
         result = []
         for event, fields, feedback in events:
             if feedback is not None:
-                state, received = feedback
-                roll, pitch = state.imu_state.rpy[:2]
-                fields = dict(fields, robot_tick=int(state.tick), host_state_received_s=received - self._begin,
-                              pelvis_roll_rad=float(roll), pelvis_pitch_rad=float(pitch), **body_measurement(state))
+                fields = dict(fields, **feedback.fields(self._begin))
             result.append((event, fields))
         return result, dropped
 
-    def snapshot(self, begin):
+    def snapshot_at_receipt(self, begin):
+        # Serialize the LowState timestamp with incoming mode packets.
         with self._condition:
-            return self._snapshot(time.monotonic(), begin)
+            now = time.monotonic()
+            return now, self._snapshot(now, begin)
+
+    def snapshot(self, begin):
+        return self.snapshot_at_receipt(begin)[1]
 
     def __call__(self):
         sample = self.snapshot(0)

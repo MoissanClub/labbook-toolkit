@@ -4,9 +4,8 @@ import hashlib
 import json
 from queue import Full, Queue
 from threading import Thread
-import time
 
-from g1_replay_monitor import body_measurement
+from g1_measurement import command_fields
 from trace_bundle import open_trace_bundle
 
 
@@ -50,8 +49,23 @@ class ReplayCapture:
         self.segment = 0
         self.source_time = None
 
-    def bind(self, begin, snapshot):
-        self.begin, self.snapshot = begin, snapshot
+    def bind(self, begin):
+        self.begin = begin
+
+    @contextmanager
+    def recording(self):
+        """Stop producers before leaving this scope, then flush pending packets."""
+        self.worker.start()
+        try:
+            yield self
+        finally:
+            self.pending.put(None)
+            self.worker.join()
+            self.bundle.manifest["host_timing"] = self.timing
+            if self.error is not None:
+                self.bundle.manifest["capture_error"] = self.error
+        if self.error is not None:
+            raise RuntimeError(f"Replay measurement failed: {self.error}")
 
     def _put(self, stream, stamp, fields):
         try:
@@ -59,34 +73,17 @@ class ReplayCapture:
         except Full:
             self.error = "Trace writer queue overflow. Capture is incomplete."
 
-    def observation(self, state, imu, stamp, sim):
-        try:
-            fields = dict(phase=self.phase, segment_index=self.segment, fsm=self.snapshot(),
-                          robot_tick=int(state.tick), mode_pr=int(state.mode_pr),
-                          mode_machine=int(state.mode_machine), _state=state)
-            for name in ("gyroscope", "accelerometer"):
-                if hasattr(imu, name):
-                    fields[name] = tuple(getattr(imu, name))
-            if sim is not None:
-                fields.update(simulation_time_s=float(sim.data.time),
-                              qpos=sim.data.qpos.tolist(), qvel=sim.data.qvel.tolist())
-            self._put("observed_trace", stamp, fields)
-        except Exception as error:
-            self.error = str(error)
+    def observation(self, sample):
+        self._put("observed_trace", sample.received, dict(
+            phase=self.phase, segment_index=self.segment, _sample=sample))
 
     def packet(self, command, started, finished, sim=None):
         try:
-            motors = [command.motor_cmd[i] for i in self.slots]
             self._put("command_trace", started, dict(
-                phase=self.phase, segment_index=self.segment, mode="arm_sdk",
+                phase=self.phase, segment_index=self.segment,
                 simulation_time_at_write_s=float(sim.data.time) if sim is not None else None,
                 send_finished_s=finished - self.begin, latest_requested_source_s=self.source_time,
-                mode_pr=int(command.mode_pr), mode_machine=int(command.mode_machine),
-                arm_weight=float(command.motor_cmd[self.weight_slot].q),
-                joint_targets=[float(m.q) for m in motors],
-                target_velocities_rad_s=[float(m.dq) for m in motors],
-                feedforward_torques_nm=[float(m.tau) for m in motors],
-                kp=[float(m.kp) for m in motors], kd=[float(m.kd) for m in motors]))
+                **command_fields(command, self.slots, self.weight_slot)))
         except Exception as error:
             self.error = str(error)
 
@@ -98,10 +95,7 @@ class ReplayCapture:
             stream, elapsed, fields = item
             try:
                 if stream == "observed_trace":
-                    state = fields.pop("_state")
-                    roll, pitch, yaw = state.imu_state.rpy
-                    fields.update(pelvis_roll_rad=float(roll), pelvis_pitch_rad=float(pitch),
-                                  pelvis_yaw_rad=float(yaw), **body_measurement(state))
+                    fields.update(fields.pop("_sample").trace_fields(self.begin))
                 self.bundle.write(stream, elapsed, **fields)
                 timing = self.timing.setdefault(stream, dict(first_s=elapsed, last_s=elapsed, max_gap_s=0.))
                 timing["max_gap_s"] = max(timing["max_gap_s"], elapsed - timing["last_s"])
@@ -142,19 +136,11 @@ def capture_replay(directory, *, urdf, contracts, sources, keys, body_keys, simu
                              segment_index=index, label=label, source_time_s=float(timestamp),
                              joint_positions=list(values))
         recorder = ReplayCapture(bundle, slots, weight_slot)
-        recorder.worker.start()
         try:
-            yield recorder
+            with recorder.recording():
+                yield recorder
         finally:
-            # The runner has closed the SDK and handled any emergency before draining.
-            recorder.pending.put(None)
-            recorder.worker.join()
-            bundle.manifest["host_timing"] = recorder.timing
-            if recorder.error is not None:
-                bundle.manifest["capture_error"] = recorder.error
             bundle.manifest["sha256"] = {p.name: digest(p) for p in directory.iterdir()
                                          if p.is_file() and p.name != "trace_manifest.json"}
         if simulated and not (directory / "scene.mjb").is_file() and recorder.timing:
             raise RuntimeError("Rehearsal lacks a recorded MuJoCo scene.")
-        if recorder.error is not None:
-            raise RuntimeError(f"Replay measurement failed: {recorder.error}")

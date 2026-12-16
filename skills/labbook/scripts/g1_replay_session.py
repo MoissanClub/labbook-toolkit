@@ -1,6 +1,5 @@
 """Operator-facing phases for the reviewed G1 arm SDK."""
 
-from collections import namedtuple
 from contextlib import contextmanager
 import json
 import math
@@ -14,7 +13,8 @@ import termios
 import time
 import tty
 
-from g1_replay_monitor import SportModeReader, body_measurement, describe, sample_feedback
+from g1_measurement import G1Measurement, measured_positions, mode_snapshot, sample_feedback, sensor_fields
+from g1_replay_monitor import SportModeReader, describe
 
 from replay_core import ReplayTrajectory
 
@@ -97,35 +97,15 @@ class PelvisTiltDiagnostics:
             return super()._check_state(state)
         except RuntimeError as error:
             if str(error) == "Pelvis tilt exceeds the reviewed live-gravity envelope":
-                roll, pitch = state.imu_state.rpy[:2]
                 self.fault_context = {
                     "reason": "pelvis_tilt", "robot_tick": int(state.tick),
-                    "pelvis_roll_rad": float(roll), "pelvis_pitch_rad": float(pitch),
                     "limit_rad": self.config.max_tilt_rad,
                 }
             if self.fault_context is not None:
-                self.fault_context.update(robot_tick=int(state.tick), **body_measurement(state))
+                self.fault_context.update(robot_tick=int(state.tick), **sensor_fields(state))
+                if hasattr(state, "observation_id"):
+                    self.fault_context["observation_id"] = state.observation_id
             raise
-
-
-# The pinned Arm SDK reads these fields from LowState. Snapshot them at receipt so
-# repeated SDK deepcopy() calls under the publisher lock can share immutable data.
-_Motor = namedtuple("_Motor", "q dq tau_est")
-_IMU = namedtuple("_IMU", "quaternion rpy")
-
-
-class ReplayState(namedtuple("_ReplayState", "tick mode_pr mode_machine motor_state imu_state")):
-    __slots__ = ()
-
-    @classmethod
-    def from_message(cls, message):
-        imu = message.imu_state
-        return cls(message.tick, message.mode_pr, message.mode_machine,
-                   tuple(_Motor(m.q, m.dq, m.tau_est) for m in message.motor_state),
-                   _IMU(tuple(imu.quaternion), tuple(imu.rpy)))
-
-    def __deepcopy__(self, memo):
-        return self
 
 
 class HandoffTransport:
@@ -137,6 +117,7 @@ class HandoffTransport:
         self.compact_feedback = compact_feedback
         self.write_count = 0
         self.monitor = None
+        self.measurement = None
         self.capture = None
         self.last_write_started = self.last_write_finished = None
         # Requested/last active weight are accessed under the SDK publisher lock.
@@ -146,13 +127,11 @@ class HandoffTransport:
 
     def connect(self, config, callback):
         if self.compact_feedback or self.monitor is not None or self.capture is not None:
+            measurement = self.measurement or G1Measurement(
+                time.monotonic(), self.monitor, monitor=self.monitor, recorder=self.capture)
+
             def receive(message):
-                received = time.monotonic()
-                state = ReplayState.from_message(message)
-                if self.monitor is not None:
-                    self.monitor.feedback(state, received)
-                if self.capture is not None:
-                    self.capture.observation(state, message.imu_state, received, getattr(self.transport, "sim", None))
+                state = measurement.receive(message, getattr(self.transport, "sim", None))
                 callback(state if self.compact_feedback else message)
             self.transport.connect(config, receive)
         else:
@@ -323,10 +302,13 @@ class ModeLog:
         self.ordered = ordered
         self.capture = getattr(getattr(robot, "transport", None), "capture", None)
         if self.capture is not None:
-            self.capture.bind(self.begin, self.snapshot)
+            self.capture.bind(self.begin)
         if self.monitor is not None:
             self.monitor.start(self.begin)
             robot.transport.monitor = self.monitor
+        if self.monitor is not None or self.capture is not None:
+            robot.transport.measurement = G1Measurement(
+                self.begin, self.reader, monitor=self.monitor, recorder=self.capture)
 
     def update(self, phase=None, *, quiet=False):
         """Run on the controller thread, without blocking the SDK callback."""
@@ -381,11 +363,7 @@ class ModeLog:
         return message
 
     def snapshot(self):
-        if hasattr(self.reader, "snapshot"):
-            return self.reader.snapshot(self.begin)
-        # Offline rehearsals use a synthetic constant mode, without DDS timestamps.
-        return dict(pair=self.reader(), status="synthetic", read_host_s=time.monotonic() - self.begin,
-                    received_host_s=None, received_unix_ns=None, age_s=None, max_age_s=None)
+        return mode_snapshot(self.reader, self.begin)
 
     def check(self, phase="readiness"):
         self.update(phase)
@@ -434,10 +412,6 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
         log.write(json.dumps({"event": event, "host_elapsed_s": time.monotonic() - begin, **fields}) + "\n")
 
     mode_log = ModeLog(read_mode, begin, record)
-
-    def observe():
-        state = robot.observation()
-        return np.array([state[k] for k in keys]), np.array([state[k] for k in dq_keys])
 
     def send(phase, target, trace_time=None):
         nonlocal hold_target
@@ -600,7 +574,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
         robot.connect()
         while True:
             wait_regular(mode_log.check, controls, record, announce)
-            validate_acquisition(observe()[0])
+            validate_acquisition(measured_positions(robot, keys))
             announce("Regular mode confirmed. Check the clear return path to home. Press Enter to acquire arm control at the current measured pose.")
             while mode_log.check("await_acquisition") == REGULAR_STANDING:
                 if controls("readiness check") == "continue":
@@ -609,7 +583,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
                 time.sleep(0.05)
             else:
                 continue
-            validate_acquisition(observe()[0])
+            validate_acquisition(measured_positions(robot, keys))
             if mode_log.check("acquisition") == REGULAR_STANDING:
                 record("locomotion_mode_at_acquisition", observed=REGULAR_STANDING)
                 break
@@ -655,7 +629,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
 
         if stage != "hold":
             phase("return_home_ramp", "Moving from the current arm pose to the reviewed home pose.")
-            ramp("return_home_ramp", observe()[0], home)
+            ramp("return_home_ramp", measured_positions(robot, keys), home)
         controlled_release(robot, cfg, keys, send, poll, record, announce, home)
     except CompleteReplay:
         early_complete = True
