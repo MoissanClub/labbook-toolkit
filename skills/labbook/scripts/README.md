@@ -1,0 +1,153 @@
+# Labbook script architecture
+
+The replay tools answer three questions. What motion did the source request?
+What commands did the runner issue? What did the robot or simulator do?
+The tools preserve each answer independently so a reviewer can locate where a
+trajectory diverged.
+
+## Choose an entry point
+
+| Task | Start here | Result |
+| --- | --- | --- |
+| Test position tracking in a MuJoCo scene | [replay_joint_positions.py](replay_joint_positions.py) | Replay of named joint targets, measured positions and a comparison report |
+| Rehearse a G1 plan with the Arm SDK workflow | [replay-simulation.sh](replay-simulation.sh) | Simulated session with the G1 runner, checkpoints and capture |
+| Inspect a measured G1 pose log | [replay-simulation.sh](replay-simulation.sh) with a JSONL or compressed JSONL log | The configured renderer displays measured poses. This path cannot evaluate physics tracking. |
+| Run the reviewed G1 hardware workflow | [replay-physical.sh](replay-physical.sh) | Physical runner with setup checks, operator checkpoints and telemetry |
+| Compare issued hardware targets with measurements in MuJoCo | [export_g1_replay.py](export_g1_replay.py) | Aligned position CSVs for the direct MuJoCo runner |
+
+Read the [G1 operator workflow](../workflows/unitree-g1-replay.md) before
+hardware use. The [direct MuJoCo workflow](../workflows/joint-replay.md)
+explains the simulation timing and comparison options.
+
+## How a replay runs
+
+```mermaid
+flowchart TD
+    A["G1 simulation or physical launcher"] --> B["g1_trace_replay.py"]
+    B --> C["replay_unitree_g1.py · single plan"]
+    B --> D["g1_replay_sequence.py · ordered plans"]
+    C --> E["g1_replay_session.py · session and transport"]
+    D --> E
+    E --> F["Arm SDK simulation or physical robot"]
+    G["replay_core.py · trace loading and scheduling"] --> C
+    G --> H["replay_joint_positions.py · direct MuJoCo"]
+    F --> I["G1 measurement and recording"]
+    I --> J["trace_bundle.py"]
+    H --> J
+```
+
+Both shell launchers select Python and call [g1_trace_replay.py](g1_trace_replay.py).
+It resolves input by content, checks the configured code fingerprints and setup,
+selects a runner, and archives the result. The single-plan runner
+[replay_unitree_g1.py](replay_unitree_g1.py) prepares and validates a plan.
+[g1_replay_sequence.py](g1_replay_sequence.py) coordinates an ordered batch
+under one arm acquisition. Each plan keeps its own limits and segment index.
+
+[g1_replay_session.py](g1_replay_session.py) provides shared transport,
+operator input, phase handling and control decisions. The approach moves to
+the first pose, playback follows the plan, and the return phase moves to the
+configured home before handback. [replay_core.py](replay_core.py) provides
+common trace parsing and trajectory scheduling. The direct MuJoCo runner
+uses those utilities and steps its own scene without the G1 SDK session.
+
+## Follow one G1 measurement
+
+The physical runner receives two independently timed DDS streams. LowState
+provides the body measurements. SportModeState reports the locomotion
+finite-state machine (FSM). A change in either stream can arrive while the
+controller waits for operator input.
+
+```mermaid
+flowchart LR
+    L["rt/lowstate"] --> M["Feedback snapshot"]
+    S["rt/sportmodestate"] --> R["SportModeReader"]
+    M --> R
+    M --> W["ReplayCapture"]
+    M --> C["SDK and replay controller"]
+    R -->|"latest FSM and age"| W
+    R -->|"events and live state"| C
+    R --> P["Background display"]
+    C -->|"successful local writes"| W
+    C --> E["Event log"]
+    W --> T["Trace writer"]
+```
+
+| Responsibility | Owner | What to inspect |
+| --- | --- | --- |
+| Acquire feedback | G1 measurement layer, described below | Robot tick, receipt time, 29 joint positions, velocities and estimated torques, pelvis orientation and optional IMU vectors |
+| Subscribe to locomotion state | [g1_replay_mode.py](g1_replay_mode.py) | DDS subscription and the `fsm_id`, `fsm_mode` pair |
+| Monitor changes | [g1_replay_monitor.py](g1_replay_monitor.py) | `SportModeReader` tracks transitions, missing or stale feedback and arm-weight writes. Its display thread can report changes while control is waiting. |
+| Record evidence | [g1_replay_capture.py](g1_replay_capture.py) | `ReplayCapture` queues observations and issued packets. A separate writer thread serializes them. |
+| Decide and act | [g1_replay_session.py](g1_replay_session.py) and [g1_replay_sequence.py](g1_replay_sequence.py) | `ModeLog` records warnings and decisions. The runner evaluates gates and handles operator commands. |
+
+These components run in one process. A slow terminal or disk should never
+determine the freshness of a control decision. Check for `monitor_overflow`,
+`capture_error` and an incomplete manifest before drawing conclusions from
+missing events or samples.
+
+### Identify the measurement implementation in your checkout
+
+- **Published baseline at `d98864b`.** `HandoffTransport.connect` in
+  [g1_replay_session.py](g1_replay_session.py) snapshots the SDK message.
+  The monitor extracts body measurements. The recorder also copies gyroscope
+  and accelerometer vectors directly from the incoming IMU when available.
+- **Shared measurement refactor.** Check for `g1_measurement.py` in this
+  directory. In checkouts containing it, `G1Measurement.receive` creates one
+  immutable `Observation` per LowState packet. The monitor, writer and timed
+  SDK use that sample. The legacy SDK retains its raw callback type.
+  `subscribe_lowstate` supports a subscriber-only diagnostic without an arm
+  publisher. Add sensor decoding here so all consumers get the same fields.
+
+In the shared implementation, match a monitor event to its body sample by
+`observation_id` within the run. Several packets can share a robot tick.
+Older logs can lack this ID. Compare receipt times and ticks, and report
+ambiguity when those fields cannot identify a unique packet.
+
+**Example.** Suppose the last body packet arrived at 1.000 s with FSM
+`501/0`. A sport packet reports `501/1` at 1.010 s. The monitor can attach
+the earlier body sample to the new event. The saved observation still carries
+the FSM known at 1.000 s. If the operator presses Enter at 2.000 s, the
+controller checks the latest available reading and its age then. The event,
+body observation and gate decision answer different questions. This ordering
+alone cannot establish what caused the transition.
+
+## Read the three durable traces
+
+[trace_bundle.py](trace_bundle.py) creates a manifest and three JSONL streams.
+Start with `trace_manifest.json` for the backend, clock, joint order, sample
+counts and completion status. Each stream has its own sequence numbers.
+
+| File | Meaning | Common interpretation error |
+| --- | --- | --- |
+| `source_input.jsonl` | Original input to this run, such as unstretched plan frames | A replay plan may already be derived from an earlier observation. Follow its provenance to find the original human or model input. |
+| `command_trace.jsonl` | Issued targets for the selected joints. G1 packets also include gains, target velocities, feedforward torques and arm weight. | A successful SDK write confirms a local request. It cannot prove actuator acceptance. |
+| `observed_trace.jsonl` | Feedback from all available joints and associated state | The G1 arm workflow commands 14 joints and records 29 body slots. SDK rehearsal can fill only the arm slots. Inspect simulated `qpos` and `qvel` for model state. |
+
+Direct MuJoCo replay uses elapsed simulation time. G1 SDK bundles use host
+monotonic time for write starts and feedback receipts, including during SDK
+rehearsal. Use the recorded simulation timestamps for physics analysis when
+available. Archived source frames may have a separate `source_time_s` and
+no run-relative `elapsed_s`. Align by clock and joint name. Matching row
+numbers across files can pair unrelated samples.
+
+For a physical-to-simulation comparison, the exporter verifies the bundle,
+selects a continuous playback interval and interpolates measured positions at
+command times. It rejects gaps above the selected tolerance and refuses to
+extrapolate. The resulting position replay omits the original gains,
+feedforward terms and stock locomotion dynamics. Keep the original bundle
+alongside the derived comparison.
+
+## Where other changes belong
+
+| Change | Files |
+| --- | --- |
+| Robot profile and reviewed limits | [embodiment_profile.py](embodiment_profile.py) and the [embodiment workflow](../workflows/embodiment-setup.md) |
+| Capture or load a measured home | [record_g1_home.py](record_g1_home.py) and [home_position.py](home_position.py) |
+| Preview planned rates and review a setup | [g1_replay_rates.py](g1_replay_rates.py), [g1_replay_review.py](g1_replay_review.py) and [archive_hardware_review.py](archive_hardware_review.py) |
+| Onboard announcements | [g1_replay_voice.py](g1_replay_voice.py) |
+| Trace schema and clock conventions | [Motion traces](../workflows/motion-traces.md) and [reproducibility capture](../workflows/reproducibility-capture.md) |
+
+Keep reusable scripts here. Store one-off diagnostics, measured homes,
+setup receipts and session notes in the private notebook. Store original
+media and large capture archives in restricted evidence storage. Record
+file IDs and SHA-256 digests in the session's `evidence.json`.
