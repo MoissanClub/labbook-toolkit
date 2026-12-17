@@ -6,7 +6,7 @@ from queue import Full, Queue
 from threading import Thread
 
 from g1_measurement import command_fields
-from trace_bundle import open_trace_bundle
+from trace_bundle import host_clock_origin, open_trace_bundle
 
 
 def digest(path):
@@ -51,6 +51,7 @@ class ReplayCapture:
 
     def bind(self, begin):
         self.begin = begin
+        self.bundle.manifest.update(host_clock_origin(begin))
 
     @contextmanager
     def recording(self):

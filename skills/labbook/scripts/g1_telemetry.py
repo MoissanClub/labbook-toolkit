@@ -2,16 +2,22 @@
 from collections import Counter
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from importlib import metadata as packages
+import hashlib
 import json
+from pathlib import Path
+import platform
+import shutil
+import sys
 import math
 from queue import Queue, Full
 from threading import Thread, Lock, Event
 import time
 
 from g1_measurement import (G1Measurement, MOTOR_FIELDS, imu_fields, lowcmd_fields,
-                            odometry_fields)
+                            odometry_fields, arm_sdk_fields, lowstate_envelope)
 from g1_replay_monitor import SportModeReader
-from trace_bundle import open_trace_bundle
+from trace_bundle import host_clock_origin, open_trace_bundle
 
 BODY = tuple(f"k{side}{joint}.q" for side in ("Left", "Right")
              for joint in ("HipPitch", "HipRoll", "HipYaw", "Knee", "AnklePitch", "AnkleRoll")
@@ -21,8 +27,10 @@ BODY = tuple(f"k{side}{joint}.q" for side in ("Left", "Right")
                   "WristRoll", "WristPitch", "WristYaw"))
 
 TOPICS = dict(fsm="rt/sportmodestate", body="rt/lowstate", torso="rt/secondary_imu",
-              lowcmd="rt/lowcmd", odom="rt/odommodestate", odom_lf="rt/lf/odommodestate")
-DECODERS = dict(torso=imu_fields, lowcmd=lowcmd_fields, odom=odometry_fields,
+              lowcmd="rt/lowcmd", arm_sdk="rt/arm_sdk",
+              odom="rt/odommodestate", odom_lf="rt/lf/odommodestate")
+DECODERS = dict(torso=imu_fields, lowcmd=lowcmd_fields, arm_sdk=arm_sdk_fields,
+                odom=odometry_fields,
                 odom_lf=odometry_fields)
 
 
@@ -32,7 +40,7 @@ def sdk(interface, domain):
     from g1_replay_mode import SportModeState_
 
     ChannelFactoryInitialize(domain, interface)
-    types = dict(body=LowState_, fsm=SportModeState_, torso=IMUState_, lowcmd=LowCmd_)
+    types = dict(body=LowState_, fsm=SportModeState_, torso=IMUState_, lowcmd=LowCmd_, arm_sdk=LowCmd_)
 
     def subscribe(key):
         if key in ("odom", "odom_lf"):
@@ -112,6 +120,15 @@ class Quality:
                 d["advancing_stamps"] += int(stamp > self.previous)
                 d["backward_stamps"] += int(stamp < self.previous)
             self.previous = stamp
+        elif key == "arm_sdk":
+            weight = row["arm_weight"]
+            d["invalid_weights"] += int(not 0 <= weight <= 1)
+            d["zero_weight"] += int(weight == 0.)
+            d["full_weight"] += int(weight == 1.)
+            d["partial_weight"] += int(0. < weight < 1.)
+            if self.previous is None:
+                d["first_weight"] = weight
+            d["last_weight"] = self.previous = weight
         elif key == "lowcmd":
             for name in ("q", "dq", "kp", "kd", "tau"):
                 d["leg_" + name + "_nonzero"] += int(any(row["motor_cmd"][name][:12]))
@@ -124,6 +141,8 @@ class Quality:
             status = "silent"
         elif span <= 0:
             status = "insufficient"
+        elif key == "arm_sdk" and d["invalid_weights"]:
+            status = "invalid_weights"
         elif key in ("body", "torso") and any(d[f] != n for f in
                                                ("quaternion_valid", "rpy", "gyroscope", "accelerometer")):
             status = "invalid_imu"
@@ -140,7 +159,7 @@ class Quality:
                 status = "inconclusive_odometry"
         if n and key in ("body", "fsm", "torso") and max(self.gap, end - self.last) > .25:
             status = "stale"
-        if status == "received" and end >= 1. and span < .8 * end:
+        if key != "arm_sdk" and status == "received" and end >= 1. and span < .8 * end:
             status = "short_coverage"
         return dict(status=status, samples=n, hz=(n-1)/span if span else None,
                     first_s=self.first, last_s=self.last, max_gap_s=self.gap if n > 1 else None,
@@ -172,6 +191,7 @@ class PassiveCapture:
                 if key == "body":
                     value = self.measurement.receive(msg)
                     stamp = value.received
+                    value = (value, lowstate_envelope(msg))
                 elif key == "fsm":
                     sample = self.reader.receive(msg)
                     stamp = sample.received
@@ -194,7 +214,11 @@ class PassiveCapture:
                 return
             key, t, value = item
             try:
-                row = value.trace_fields(self.begin) if key == "body" else value
+                row = value
+                if key == "body":
+                    sample, envelope = value
+                    row = sample.trace_fields(self.begin)
+                    row["lowstate"] = envelope
                 stats = self.metrics[key]
                 if key == "body":
                     self.bundle.write("observed_trace", t, **row)
@@ -212,10 +236,24 @@ class PassiveCapture:
         try:
             with self.lock:
                 self.begin = time.monotonic()
+                self.bundle.manifest.update(host_clock_origin(self.begin))
                 self.bundle.manifest["started_utc"] = datetime.now(timezone.utc).isoformat()
                 self.measurement = G1Measurement(self.begin, self.reader)
                 self.running = True
-            (wait or self.failed.wait)(seconds)
+            if seconds is None:
+                import select
+                print("Recording · Enter in this terminal closes the recorder only.", flush=True)
+                last_report = self.begin
+                while not self.failed.is_set():
+                    if time.monotonic() - last_report >= 5.:
+                        print("Saved rows", {k: v.count for k, v in self.metrics.items()}, flush=True)
+                        last_report = time.monotonic()
+                    if select.select([sys.stdin], [], [], .25)[0]:
+                        if not sys.stdin.readline():
+                            raise EOFError("Recorder terminal closed")
+                        break
+            else:
+                (wait or self.failed.wait)(seconds)
         finally:
             with self.lock:
                 self.running = False
@@ -235,19 +273,57 @@ class PassiveCapture:
             raise RuntimeError(self.errors[0])
 
 
-def record(path, interface, domain=0, seconds=10., *, factory=sdk, wait=None):
-    if not interface.strip() or not math.isfinite(seconds) or not 1 <= seconds <= 60:
-        raise ValueError("Specify a network interface and 1–60 seconds")
+def checksum(path):
+    h = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+ASSETS = ("robot.urdf", "scene.mjb", "scene.json", "contract.json", "context.json")
+
+
+def record(path, interface, domain=0, seconds=10., *, factory=sdk, wait=None,
+           expect_arm_sdk=False, assets=None):
+    if not interface.strip() or (seconds is not None and
+                                 (not math.isfinite(seconds) or not 1 <= seconds <= 3600)):
+        raise ValueError("Specify a network interface and 1–3600 seconds or interactive recording")
+    assets = assets or {}
+    if not set(assets) <= set(ASSETS):
+        raise ValueError("Unknown replay asset")
+    if "contract.json" in assets and "robot.urdf" in assets:
+        expected = json.loads(Path(assets["contract.json"]).read_bytes()).get("urdf_sha256")
+        if expected and expected != checksum(Path(assets["robot.urdf"])):
+            raise ValueError("Contract and model hashes differ")
     parts = {k: f"observed_trace.{k}.jsonl" for k in TOPICS if k != "body"}
     metadata = dict(backend="g1_passive_dds" if factory is sdk else "synthetic",
                     network_interface=interface, domain_id=domain, requested_s=seconds,
                     observed_joint_order=BODY, command_joint_order=[], topics=TOPICS,
                     observed_partitions=parts, subscription_errors={},
+                    expected_arm_sdk=expect_arm_sdk, arm_sdk_publisher="unknown",
+                    arm_sdk_joint_order=BODY[15:29], arm_sdk_slots=list(range(15, 29)),
+                    arm_weight_slot=29, quaternion_order="wxyz", capture_version=2,
+                    observation_elapsed_basis="host_callback_monotonic", python=platform.python_version(),
+                    assets=list(assets), missing_assets=sorted(set(ASSETS) - set(assets)),
+                    limitations=["DDS receipt does not identify the publisher or prove actuator application",
+                                 "Source intent, operator decisions and RPCs require the controller log",
+                                 "Support forces, contacts and absolute base pose are unverified"],
                     lowcmd_publisher="unknown", odometry_frame="unverified",
                     joint_position_unit="rad", velocity_unit="rad/s", torque_unit="Nm")
+    metadata["packages"] = {}
+    for name in ("cyclonedds", "unitree_sdk2py"):
+        try:
+            metadata["packages"][name] = packages.version(name)
+        except packages.PackageNotFoundError:
+            metadata["packages"][name] = None
     with open_trace_bundle(path, clock_id="host_monotonic", metadata=metadata) as bundle:
         info = bundle.manifest
         try:
+            for name, source in assets.items():
+                shutil.copyfile(source, path / name)
+                if checksum(path / name) != checksum(Path(source)):
+                    raise ValueError(f"Replay asset changed during capture: {name}")
             subscribe = factory(interface, domain)
             with ExitStack() as stack:
                 files = {k: stack.enter_context((path / f).open("x")) for k, f in parts.items()}
@@ -261,7 +337,11 @@ def record(path, interface, domain=0, seconds=10., *, factory=sdk, wait=None):
                         info["subscription_errors"][key] = str(exc)
                         if key in ("body", "fsm"):
                             raise
+                if info["subscription_errors"]:
+                    print("Subscription errors", info["subscription_errors"], flush=True)
                 capture.run(seconds, wait)
+            info["sha256"] = {name: checksum(path / name) for name in
+                              (*info["streams"].values(), *parts.values(), *assets)}
         except BaseException as exc:
             info["failure"] = f"{type(exc).__name__}: {exc}"
             raise
@@ -269,9 +349,14 @@ def record(path, interface, domain=0, seconds=10., *, factory=sdk, wait=None):
         for key in info["subscription_errors"]:
             results[key]["status"] = "subscription_error"
         good = {k for k, result in results.items() if result["status"] == "received"}
+        arm = results["arm_sdk"]
+        info["arm_sdk_active_observed"] = bool(arm["details"].get("full_weight", 0)
+                                                or arm["details"].get("partial_weight", 0))
         if "fsm" not in good or results["body"]["status"] not in ("received", "missing_motor_fields"):
             info["outcome"] = "failed_baseline"
-        elif not {"body", "torso", "lowcmd"} <= good or not good.intersection(("odom", "odom_lf")):
+        elif (not {"body", "torso", "lowcmd"} <= good or not good.intersection(("odom", "odom_lf"))
+              or arm["status"] not in ("silent", "received")
+              or (expect_arm_sdk and not info["arm_sdk_active_observed"])):
             info["outcome"] = "partial"
         else:
             info["outcome"] = "coverage_passed"
@@ -283,21 +368,34 @@ def report(info):
         rate = "n/a" if s["hz"] is None else f'{s["hz"]:.1f} Hz'
         gap = "n/a" if s["max_gap_s"] is None else f'{1000*s["max_gap_s"]:.1f} ms'
         print(f'{TOPICS[key]:24} {s["samples"]:6}  {rate:12} max gap {gap:12} {s["status"]}')
+    if not info["arm_sdk_active_observed"]:
+        print("No positive Arm SDK weight observed. No active command replay can be inferred.")
     print("Recorder result", info["outcome"], "· no motion or controller attribution verified.")
     return {"coverage_passed": 0, "partial": 3, "failed_baseline": 1}[info["outcome"]]
 
 
 def main():
     import argparse
-    from pathlib import Path
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--network-interface", required=True)
     parser.add_argument("--domain-id", type=int, default=0)
-    parser.add_argument("--seconds", type=float, default=10.)
+    length = parser.add_mutually_exclusive_group()
+    length.add_argument("--seconds", type=float, default=10.)
+    length.add_argument("--until-enter", action="store_true", help="Stop recording on Enter in a dedicated terminal")
+    parser.add_argument("--expect-arm-sdk", action="store_true", help="Report partial if no active arm traffic")
+    for name in ASSETS:
+        parser.add_argument("--" + name.replace(".", "-"), dest=name, type=Path,
+                            help=f"Archive this run's {name} for offline replay")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     print("READ ONLY · receiving DDS telemetry into", args.output, flush=True)
-    return report(record(args.output, args.network_interface, args.domain_id, args.seconds))
+    if args.until_enter and not sys.stdin.isatty():
+        parser.error("--until-enter needs a dedicated interactive terminal")
+    print("The Arm SDK subscriber can count as a DDS match. Check the robot receiver independently.", flush=True)
+    assets = {name: vars(args)[name] for name in ASSETS if vars(args)[name]}
+    return report(record(args.output, args.network_interface, args.domain_id,
+                         None if args.until_enter else args.seconds,
+                         expect_arm_sdk=args.expect_arm_sdk, assets=assets))
 
 
 if __name__ == "__main__":

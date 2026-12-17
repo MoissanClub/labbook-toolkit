@@ -55,7 +55,15 @@ Record source input, commands issued, and observed state as three independent
 time series. Capture every available joint in observed state and keep its
 joint order separate from the command order.
 
-For a passive G1 measurement request use the [read-only DDS inventory](scripts/README.md#passive-g1-telemetry).
+Plan independent measurement for every physical experiment. For G1 use the
+[read-only DDS recorder](scripts/README.md#passive-g1-telemetry) in its own
+process. Review subscriber effects first. A matching recorder can satisfy
+a publisher's DDS match check. Require independent robot receiver evidence
+for a controlled experiment and document any unavailable coverage.
+Keep the controller's exact source input, write log, decisions, RPC results,
+operator events and faults. Archive the model, scene, configuration, clocks
+and initial state. Run [offline review](scripts/g1_telemetry_review.py)
+before claiming replay coverage. Record missing streams and assets.
 Retain every observed partition with the manifest. Distinguish measured packet rates
 from robot publication rates and classify silent or placeholder signals explicitly.
 A coverage result never authorizes arm acquisition or replay.

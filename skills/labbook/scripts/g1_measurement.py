@@ -114,6 +114,22 @@ def lowcmd_fields(message):
                            for name in ("mode", "q", "dq", "kp", "kd", "tau", "reserve")})
 
 
+def arm_sdk_fields(message):
+    """Preserve the wire fields, plus the same 14-joint view as the local writer."""
+    if len(message.motor_cmd) != 35:
+        raise ValueError("G1 Arm SDK expects 35 LowCmd slots including weight slot 29")
+    return {**lowcmd_fields(message), **command_fields(message, range(15, 29), 29)}
+
+
+def lowstate_envelope(message):
+    """Copy packet-level context before DDS can reuse the message."""
+    result = {k: tuple(getattr(message, k)) for k in ("version", "reserve", "wireless_remote")
+              if getattr(message, k, None) is not None}
+    if hasattr(message, "crc"):
+        result["crc"] = int(message.crc)
+    return result
+
+
 def odometry_fields(message):
     """Raw unitree_go odometry estimate. Frame and foot semantics are unverified."""
     return dict(stamp_sec=int(message.stamp.sec), stamp_nanosec=int(message.stamp.nanosec),

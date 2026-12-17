@@ -67,7 +67,7 @@ For the first pilot, verify from a fresh session that one run's manifest leads t
 ### Read-only G1 measurement
 
 The [passive recorder](skills/labbook/scripts/README.md#passive-g1-telemetry)
-captures all body motors, two IMUs, raw FSM, observed LowCmd and candidate
+captures all body motors, two IMUs, raw FSM, observed Arm SDK and LowCmd packets, and candidate
 odometry streams with independent receipt timing. It has no motion interface.
 
 ### Simulation replay in MuJoCo

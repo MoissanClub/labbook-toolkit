@@ -180,10 +180,12 @@ Keep existing receipts and rehearse the new revision before any motion review.
 | `rt/lowstate` | main file | 29 q/dq/tau_est, pelvis IMU and temperature, robot tick, latest FSM, body_motor arrays for ddq, temperature pairs, vol, mode, motorstate, sensor and reserve |
 | `rt/secondary_imu` | torso | Quaternion, RPY, gyro, acceleration, temperature |
 | `rt/sportmodestate` | fsm | Every received ID, submode, task ID, task time and Unix receipt ns, including repeated values |
+| `rt/arm_sdk` | arm_sdk | All 35 wire slots plus 14 named targets, velocities, Kp, Kd, feedforward, mode, CRC and authority weight in slot 29 |
 | `rt/lowcmd` | lowcmd | All transmitted slots, modes, targets, gains, tau, reserve and packet CRC as received. Publisher, CRC validity and application unverified |
 | `rt/odommodestate`, `rt/lf/odommodestate` | odom, odom_lf | Probe the unitree_go SportModeState binding for position, velocity, yaw speed, device stamp, error code, IMU and opaque foot array |
 
-The raw foot array cannot establish G1 contact or force. Preserve raw SDK
+The body file also stores LowState version, CRC, reserve and wireless remote
+bytes when present. Keep these files private. The raw foot array cannot establish G1 contact or force. Preserve raw SDK
 units and unknown fields without assuming calibration. Review zero-only
 fields and odometry frame, drift and sign independently.
 
@@ -195,10 +197,60 @@ A closed manifest describes file completion. Inspect the outcome separately.
 
 - Exit 0, `coverage_passed`, requires body, FSM, torso, LowCmd and at least
   one odometry source. For windows of at least one second require at least
-  80% time coverage per qualifying stream. Gaps or terminal age over 250 ms
+  80% time coverage per continuous stream. Arm SDK traffic is intermittent. Gaps or terminal age over 250 ms
   invalidate the two IMUs or FSM for this diagnostic only.
 - Exit 3, `partial`, preserves useful data when extra fields or streams are
   unavailable or inconclusive. Check subscription errors and per-topic status.
   Odometry needs advancing stamps, finite nonzero evidence and no error codes.
 - Baseline failure exits 1. Interruptions or recorder errors leave an
   incomplete manifest. Retain the directory and use a new path for a retry.
+
+### Pair with an experiment
+
+Run the recorder as an independent process in a dedicated terminal. For an
+idle inventory, Arm SDK silence is expected. For a controlled experiment add
+`--expect-arm-sdk` so missing positive-weight packets produce partial coverage.
+The recorder subscribes to both command topics in either case. A reader
+can satisfy the [SDK publication match check](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/unitree_sdk2py/core/channel.py).
+Verify the intended robot receiver independently before pairing with a
+controller. Do not infer readiness from a successful write. Keep the
+controller's own safety feedback and logging enabled.
+
+```sh
+python3 g1_telemetry.py --network-interface "$ROBOT_INTERFACE" --until-enter \
+  --expect-arm-sdk --output passive.traces --robot-urdf robot.urdf \
+  --contract-json contract.json --context-json context.json
+```
+
+Start before acquisition and stop with Enter after the post-run window.
+Enter here ends recording only. Ctrl-C leaves an incomplete capture.
+Allow space for all raw streams. The recorder logs counts while waiting.
+Use `--seconds` for a bounded capture. Supply the exact model and reviewed
+contract when available and use a credential-free context JSON for run ID,
+robot, firmware, support, payload, tool revisions and controller settings.
+Add `--scene-mjb` and `--scene-json` for the matching simulation scene and
+initialization metadata. Hash and retain external assets separately.
+Missing assets appear in the manifest. Timing uses host receipt and records
+the Linux boot fingerprint for cross-process alignment when available.
+
+### Offline review
+
+```sh
+python3 g1_telemetry_review.py passive.traces review --controller controller.traces
+```
+
+Omit `--controller` for a standalone recording. Keep both bundles, controller
+events, source inputs and the external timeline. The review checks capture
+hashes, exports all 29 measured joints to `observed.csv`, and splits received
+arm targets at every change away from full authority. Read `review.json` for
+the initial observation at or before the first positive weight, its age,
+data limitations and segment boundaries. Check gaps and controller phases
+before choosing a segment. These CSVs use the position replay format.
+The raw packet streams retain partial weights and non-position fields.
+
+For paired bundles the review compares 14 targets, velocities, feedforward,
+gains, modes and arm weight in order at wire precision. It reports the first
+divergence and compares time bounds only for equal nonempty sequences with
+shared Linux boot and monotonic clock evidence. Earlier controllers without
+clock anchors support payload comparison only. A matching sequence cannot
+prove delivery upstream, robot acceptance or which controller sent a packet.

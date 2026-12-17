@@ -35,8 +35,17 @@ def test_passive_inventory(tmp_path, monkeypatch):
             handlers["fsm"](Obj(fsm_id=501, fsm_mode=int(i == 1), task_id=i, task_time=.1))
             if i % 2 == 0:
                 handlers["body"](Obj(motor_state=[motor]*35, imu_state=imu, tick=i,
-                                      mode_pr=0, mode_machine=5))
+                                      mode_pr=0, mode_machine=5, version=[2, 0], crc=i, wireless_remote=[1]*40))
             handlers["torso"](imu)
+            if 2 <= i <= 8:
+                weight = [0., .5, 1., 1., 1., .5, 0.][i-2]
+                motors = [Obj(mode=1, q=j/10, dq=.2, kp=3., kd=.4, tau=.5, reserve=0)
+                          for j in range(35)]
+                motors[29].q = weight
+                handlers["arm_sdk"](Obj(motor_cmd=motors, crc=i, mode_pr=0,
+                                        mode_machine=5, reserve=[0]*4))
+                motors[15].q = 99.
+                motors[29].q = 99.
             handlers["lowcmd"](Obj(motor_cmd=[cmd]*35, crc=1, mode_pr=0,
                                    mode_machine=5, reserve=[0]*4))
             handlers["odom"](Obj(position=[.1]*3, velocity=[0.]*3, yaw_speed=.1, error_code=0,
@@ -44,7 +53,10 @@ def test_passive_inventory(tmp_path, monkeypatch):
             imu.gyroscope[0] = cmd.q = motor.temperature[0] = 9
 
     root = tmp_path / "data"
-    result = g1.record(root, "mock", seconds=1, factory=factory, wait=feed)
+    asset = tmp_path / "model.urdf"
+    asset.write_text("<robot/>")
+    result = g1.record(root, "mock", seconds=1, factory=factory, wait=feed,
+                       assets={"robot.urdf": asset}, expect_arm_sdk=True)
     assert set(closed) == set(handlers)
     assert result["status"] == "closed" and result["outcome"] == "coverage_passed"
     assert result["summary"]["odom_lf"]["status"] == "subscription_error"
@@ -58,6 +70,39 @@ def test_passive_inventory(tmp_path, monkeypatch):
         return list(map(json.loads, (root / f"observed_trace{suffix}.jsonl").read_text().splitlines()))
     assert rows("")[0]["body_motor"]["temperature"] == [[31, 32]] * 29
     assert rows("")[0]["pelvis_imu_temperature"] == 30
+    assert rows("")[0]["lowstate"]["wireless_remote"] == [1]*40
+    assert rows(".arm_sdk")[2]["arm_weight"] == 1.
+    assert rows(".arm_sdk")[2]["motor_cmd"]["q"][15] == 1.5
+    assert rows(".arm_sdk")[2]["joint_targets"] == [i/10 for i in range(15, 29)]
+    assert result["summary"]["arm_sdk"]["details"]["full_weight"] == 3
+    assert result["arm_sdk_active_observed"]
+    assert result["sha256"]["robot.urdf"] == g1.checksum(asset)
+    from g1_telemetry_review import review
+    from replay_core import load_trace
+    folder = tmp_path / "controller"
+    folder.mkdir()
+    for kind in ("observed_trace", "source_input"):
+        (folder / (kind + ".jsonl")).touch()
+    packets = rows(".arm_sdk")
+    controller = dict(status="closed", command_joint_order=g1.BODY[15:], sample_counts={"command_trace":7})
+    (folder / "trace_manifest.json").write_text(json.dumps(controller))
+    commands = folder / "command_trace.jsonl"
+    commands.write_text("".join(json.dumps(p)+"\n" for p in packets))
+    out = tmp_path / "review"
+    view = review(root, out, folder)
+    assert view["comparison"]["same_ordered_arm_payloads"]
+    assert view["comparison"]["send_to_receipt_s"] is None
+    assert view["active_start_bracketed"]
+    assert view["initial_observation"]["robot_tick"] == 2
+    assert len(load_trace(out / "observed.csv", None)[0]) == 29
+    keys, frames = load_trace(out / "arm-full-weight-000.csv", None)
+    assert len(keys) == 14 and len(frames) == 3
+    packets[3]["kp"][0] += 1.
+    commands.write_text("".join(json.dumps(p)+"\n" for p in packets))
+    assert review(root, tmp_path / "different", folder)["comparison"]["first_divergent_index"] == 3
+    (root / "robot.urdf").write_text("changed")
+    with pytest.raises(ValueError, match="checksum"):
+        review(root, tmp_path / "bad")
     assert rows(".torso")[0]["gyroscope"][0] == 1
     assert rows(".lowcmd")[0]["motor_cmd"]["q"] == [.2]*35
     assert rows(".odom")[-1]["stamp_nanosec"] == 10
@@ -139,11 +184,15 @@ def test_sdk_packet_roundtrip_without_network(tmp_path, monkeypatch):
             subscriptions["rt/lowstate"](body)
             subscriptions["rt/secondary_imu"](body.imu_state)
             subscriptions["rt/lowcmd"](sdk.unitree_hg_msg_dds__LowCmd_())
+            wire = sdk.unitree_hg_msg_dds__LowCmd_()
+            wire.motor_cmd[29].q = .25
+            subscriptions["rt/arm_sdk"](wire)
             subscriptions["rt/odommodestate"](odom)
 
     result = g1.record(tmp_path/"data", "mock", wait=feed)
     assert result["outcome"] == "coverage_passed"
     assert result["summary"]["body"]["details"]["sensor_complete"] == 2
+    assert result["summary"]["arm_sdk"]["details"]["partial_weight"] == 2
 
 
 def test_missing_extra_fields_and_short_window():
@@ -159,3 +208,25 @@ def test_missing_extra_fields_and_short_window():
     for i in range(2):
         metric.update("lowcmd", .1*i, dict(motor_cmd={k: [0.]*35 for k in ("q","dq","kp","kd","tau")}))
     assert metric.report("lowcmd", 10.)["status"] == "short_coverage"
+
+
+def test_asset_contract_mismatch_precedes_subscription(tmp_path):
+    robot = tmp_path / "robot"
+    robot.write_bytes(b"<robot/>")
+    contract = tmp_path / "contract"
+    contract.write_text(json.dumps(dict(urdf_sha256="wrong")))
+    with pytest.raises(ValueError, match="model hashes"):
+        g1.record(tmp_path / "bundle", "mock", assets={"robot.urdf": robot, "contract.json": contract},
+                  factory=lambda *_: pytest.fail("should not subscribe"))
+
+
+def test_arm_weight_and_slot_checks():
+    from g1_measurement import arm_sdk_fields
+    with pytest.raises(ValueError, match="35"):
+        arm_sdk_fields(Obj(motor_cmd=[None] * 29))
+    metric = g1.Quality()
+    for i, weight in enumerate([0., .25, 1., 0.]):
+        metric.update("arm_sdk", i / 10, dict(arm_weight=weight))
+    assert metric.report("arm_sdk", 10)["status"] == "received"
+    metric.update("arm_sdk", .5, dict(arm_weight=2.))
+    assert metric.report("arm_sdk", 10)["status"] == "invalid_weights"

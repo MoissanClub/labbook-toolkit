@@ -35,3 +35,14 @@ sequence starting at zero on the same host-monotonic elapsed clock. Keep
 all partitions together and align by elapsed time, never by row number.
 LowCmd traffic observed from other publishers belongs to observed data.
 Passive source and issued-command files stay empty.
+
+For physical G1 recording keep the original controller bundle as well as
+the independent receiver. `observed_trace.arm_sdk.jsonl` and
+`observed_trace.lowcmd.jsonl` preserve received commands with separate clocks
+from the local send events. Never relabel received traffic as locally issued.
+The [capture review](../scripts/g1_telemetry_review.py) checks integrity,
+compares ordered payloads and exports position-only inputs. Keep all raw
+packets for replay of authority, gains, velocities and torques. Attach source
+input, control decisions, RPC outcomes, model/scene assets and unmeasured
+setup conditions to the session. Report unobserved channels and missing
+clock anchors explicitly before inferring sim-to-real gaps.

@@ -1,10 +1,28 @@
 """Canonical source, command and observation JSONL datasets for a labbook run."""
 
 from contextlib import contextmanager, ExitStack
+import hashlib
 import json
 import math
+from pathlib import Path
+import time
 
 STREAMS = ("source_input", "command_trace", "observed_trace")
+
+
+def host_clock_origin(begin):
+    """Identify a common monotonic origin across processes on the same Linux boot."""
+    now = time.monotonic()
+    origin = dict(host_monotonic_origin_s=begin,
+                  host_unix_origin_ns_estimate=time.time_ns() - round((now - begin) * 1e9))
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_bytes().strip()
+    except OSError:
+        pass
+    else:
+        if boot:
+            origin["boot_sha256"] = hashlib.sha256(boot).hexdigest()
+    return origin
 
 
 class TraceBundle:
