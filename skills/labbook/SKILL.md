@@ -55,6 +55,11 @@ Record source input, commands issued, and observed state as three independent
 time series. Capture every available joint in observed state and keep its
 joint order separate from the command order.
 
+For a passive G1 measurement request use the [read-only DDS inventory](scripts/README.md#passive-g1-telemetry).
+Retain every observed partition with the manifest. Distinguish measured packet rates
+from robot publication rates and classify silent or placeholder signals explicitly.
+A coverage result never authorizes arm acquisition or replay.
+
 ## Determine the mode first
 
 Classify current work as one or more of:

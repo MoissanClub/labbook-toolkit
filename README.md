@@ -64,6 +64,12 @@ Drive settings are preserved. Restart the agent after either operation.
 
 For the first pilot, verify from a fresh session that one run's manifest leads to the original video and telemetry and that both cover the event you intend to analyze.
 
+### Read-only G1 measurement
+
+The [passive recorder](skills/labbook/scripts/README.md#passive-g1-telemetry)
+captures all body motors, two IMUs, raw FSM, observed LowCmd and candidate
+odometry streams with independent receipt timing. It has no motion interface.
+
 ### Simulation replay in MuJoCo
 
 From the toolkit checkout, use a Python environment with MuJoCo and a scene

@@ -27,3 +27,11 @@ an empty actuator command stream.
 The replayers create a bundle by default. Use `--trace-dir` to choose its
 path. Use a new directory for each attempt. A manifest marked `closed`
 means writing finished, and the replay outcome is recorded separately.
+
+The [passive G1 recorder](../scripts/README.md#passive-g1-telemetry) keeps
+body feedback in `observed_trace.jsonl`. Its manifest maps `observed_partitions`
+to additional `observed_trace.<topic>.jsonl` files. Each has a separate
+sequence starting at zero on the same host-monotonic elapsed clock. Keep
+all partitions together and align by elapsed time, never by row number.
+LowCmd traffic observed from other publishers belongs to observed data.
+Passive source and issued-command files stay empty.

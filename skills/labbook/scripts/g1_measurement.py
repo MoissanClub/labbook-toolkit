@@ -83,6 +83,45 @@ def sensor_fields(state):
     return fields
 
 
+MOTOR_FIELDS = ("ddq", "temperature", "vol", "mode", "motorstate", "sensor", "reserve")
+
+
+def motor_details(motors):
+    """Own optional SDK fields in body order. Missing is distinct from zero."""
+    def copy(value):
+        if value is None or isinstance(value, (int, float)):
+            return value
+        return tuple(value)
+
+    return tuple((key, tuple(copy(getattr(m, key, None)) for m in motors[:29]))
+                 for key in MOTOR_FIELDS if any(hasattr(m, key) for m in motors[:29]))
+
+
+def imu_fields(imu):
+    return {name: _vector(imu, name) for name in
+            ("quaternion", "rpy", "gyroscope", "accelerometer")} | {
+                "temperature": getattr(imu, "temperature", None)}
+
+
+def lowcmd_fields(message):
+    """Passively observed bus traffic. Neither publisher nor application is known."""
+    motors = message.motor_cmd
+    if len(motors) < 29:
+        raise ValueError("LowCmd is missing body slots")
+    return dict(mode_pr=int(message.mode_pr), mode_machine=int(message.mode_machine),
+                crc=int(message.crc), reserve=tuple(message.reserve),
+                motor_cmd={name: tuple(getattr(m, name) for m in motors)
+                           for name in ("mode", "q", "dq", "kp", "kd", "tau", "reserve")})
+
+
+def odometry_fields(message):
+    """Raw unitree_go odometry estimate. Frame and foot semantics are unverified."""
+    return dict(stamp_sec=int(message.stamp.sec), stamp_nanosec=int(message.stamp.nanosec),
+                position=tuple(message.position), velocity=tuple(message.velocity),
+                yaw_speed=message.yaw_speed, error_code=int(message.error_code),
+                imu=imu_fields(message.imu_state), foot_force_raw=_vector(message, "foot_force"))
+
+
 class Observation(NamedTuple):
     """Immutable SDK-compatible sample. observation_id is local to this stream."""
     tick: int
@@ -94,6 +133,8 @@ class Observation(NamedTuple):
     received: float
     fsm_items: tuple
     simulation: tuple | None
+    motor_extras: tuple = ()
+    imu_temperature: int | None = None
 
     def __deepcopy__(self, memo):
         return self
@@ -107,6 +148,10 @@ class Observation(NamedTuple):
     def trace_fields(self, begin):
         fields = self.fields(begin)
         fields["fsm"] = dict(self.fsm_items)
+        if self.motor_extras:
+            fields["body_motor"] = dict(self.motor_extras)
+        if self.imu_temperature is not None:
+            fields["pelvis_imu_temperature"] = self.imu_temperature
         if self.simulation is not None:
             fields["simulation_time_s"], fields["qpos"], fields["qvel"] = self.simulation
         return fields
@@ -138,7 +183,8 @@ class G1Measurement:
             int(message.tick), int(message.mode_pr), int(message.mode_machine),
             tuple(Motor(m.q, m.dq, m.tau_est) for m in message.motor_state),
             IMU(tuple(imu.quaternion), tuple(imu.rpy), _vector(imu, "gyroscope"), _vector(imu, "accelerometer")),
-            next(self._ids), received, tuple(fsm.items()), simulation)
+            next(self._ids), received, tuple(fsm.items()), simulation,
+            motor_details(message.motor_state), getattr(imu, "temperature", None))
         if self.monitor is not None:
             self.monitor.feedback(sample)
         if self.recorder is not None:

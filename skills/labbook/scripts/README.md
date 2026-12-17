@@ -156,3 +156,49 @@ Keep reusable scripts here. Store one-off diagnostics, measured homes,
 setup receipts and session notes in the private notebook. Store original
 media and large capture archives in restricted evidence storage. Record
 file IDs and SHA-256 digests in the session's `evidence.json`.
+
+## Passive G1 telemetry
+
+Use [g1_telemetry.py](g1_telemetry.py) on a host with Unitree SDK2 Python
+and Cyclone DDS. Pick the verified robot interface and a new private path.
+
+```sh
+umask 077
+python3 g1_telemetry.py --network-interface "$ROBOT_INTERFACE" --domain-id 0 \
+  --seconds 10 --output ./new-passive-bundle
+```
+
+The recorder opens subscribers only. It never takes authority. This separate
+process adds no extra subscriptions to the replay controller. It uses the
+same [measurement module](g1_measurement.py) and [FSM reader](g1_replay_monitor.py)
+for body snapshots. Extended body fields are also saved in replay observations
+when available. Changes to measurement code change replay fingerprints.
+Keep existing receipts and rehearse the new revision before any motion review.
+
+| Topic | Observed file suffix | Contents |
+| --- | --- | --- |
+| `rt/lowstate` | main file | 29 q/dq/tau_est, pelvis IMU and temperature, robot tick, latest FSM, body_motor arrays for ddq, temperature pairs, vol, mode, motorstate, sensor and reserve |
+| `rt/secondary_imu` | torso | Quaternion, RPY, gyro, acceleration, temperature |
+| `rt/sportmodestate` | fsm | Every received ID, submode, task ID, task time and Unix receipt ns, including repeated values |
+| `rt/lowcmd` | lowcmd | All transmitted slots, modes, targets, gains, tau, reserve and packet CRC as received. Publisher, CRC validity and application unverified |
+| `rt/odommodestate`, `rt/lf/odommodestate` | odom, odom_lf | Probe the unitree_go SportModeState binding for position, velocity, yaw speed, device stamp, error code, IMU and opaque foot array |
+
+The raw foot array cannot establish G1 contact or force. Preserve raw SDK
+units and unknown fields without assuming calibration. Review zero-only
+fields and odometry frame, drift and sign independently.
+
+Read `trace_manifest.json` before using the files. The recorder computes
+Hz from delivered row intervals, tracks maximum gaps, repeated ticks, FSM
+edges, field coverage and nonzero counts. Its bounded writer fails on queue
+overflow or invalid JSON numbers. It cannot detect every upstream DDS loss.
+A closed manifest describes file completion. Inspect the outcome separately.
+
+- Exit 0, `coverage_passed`, requires body, FSM, torso, LowCmd and at least
+  one odometry source. For windows of at least one second require at least
+  80% time coverage per qualifying stream. Gaps or terminal age over 250 ms
+  invalidate the two IMUs or FSM for this diagnostic only.
+- Exit 3, `partial`, preserves useful data when extra fields or streams are
+  unavailable or inconclusive. Check subscription errors and per-topic status.
+  Odometry needs advancing stamps, finite nonzero evidence and no error codes.
+- Baseline failure exits 1. Interruptions or recorder errors leave an
+  incomplete manifest. Retain the directory and use a new path for a retry.
