@@ -56,24 +56,17 @@ uses those utilities and steps its own scene without the G1 SDK session.
 
 ## Follow one G1 measurement
 
-The physical runner receives two independently timed DDS streams. LowState
-provides the body measurements. SportModeState reports the locomotion
-finite-state machine (FSM). A change in either stream can arrive while the
-controller waits for operator input.
+Follow the [measurement principle](../workflows/measurement.md) for every experiment.
 
 ```mermaid
 flowchart LR
-    L["rt/lowstate"] --> M["G1Measurement.receive"]
-    S["rt/sportmodestate"] --> R["SportModeReader"]
-    M --> R
-    M --> W["ReplayCapture"]
-    M --> C["SDK and replay controller"]
-    R -->|"latest FSM and age"| W
-    R -->|"events and live state"| C
-    R --> P["Background display"]
-    C -->|"successful local writes"| W
-    C --> E["Event log"]
-    W --> T["Trace writer"]
+    DDS["Body, FSM, IMUs, commands and odometry"] --> M["Independent g1_telemetry"]
+    M --> O["Observed trace and topic partitions"]
+    M --> G["Readiness status"]
+    G -->|startup and pre-acquisition| C["Controller"]
+    DDS -->|own live body and FSM feedback| C
+    C --> E["Decisions, alerts, faults and cleanup"]
+    C --> W["Source input and issued commands"]
 ```
 
 | Responsibility | Owner | What to inspect |
@@ -81,10 +74,10 @@ flowchart LR
 | Acquire feedback | [g1_measurement.py](g1_measurement.py) | Robot tick, receipt time, 29 joint positions, velocities and estimated torques, pelvis orientation and optional IMU vectors |
 | Subscribe to locomotion state | [g1_replay_mode.py](g1_replay_mode.py) | DDS subscription and the `fsm_id`, `fsm_mode` pair |
 | Monitor changes | [g1_replay_monitor.py](g1_replay_monitor.py) | `SportModeReader` tracks transitions, missing or stale feedback and arm-weight writes. Its display thread can report changes while control is waiting. |
-| Record evidence | [g1_replay_capture.py](g1_replay_capture.py) | `ReplayCapture` queues observations and issued packets. A separate writer thread serializes them. |
+| Record evidence | [g1_replay_capture.py](g1_replay_capture.py) | `ReplayCapture` queues issued packets and, in rehearsal, observations. A separate writer thread serializes them. |
 | Decide and act | [g1_replay_session.py](g1_replay_session.py) and [g1_replay_sequence.py](g1_replay_sequence.py) | `ModeLog` records warnings and decisions. The runner evaluates gates and handles operator commands. |
 
-These components run in one process. A slow terminal or disk should never
+Physical capture and control run in separate processes. A slow terminal or disk should never
 determine the freshness of a control decision. Check for `monitor_overflow`,
 `capture_error` and an incomplete manifest before drawing conclusions from
 missing events or samples.
@@ -99,14 +92,7 @@ Test both present and missing data. For example, the recorder preserves the
 gyroscope and accelerometer vectors when the IMU supplies them. An absent
 vector cannot establish zero motion.
 
-For a subscriber-only diagnostic, use `subscribe_lowstate` after DDS
-initialization and close the subscriber before draining the writer. This
-path needs no arm publisher.
-
-Match a monitor event to its body sample by
-`observation_id` within the run. Several packets can share a robot tick.
-Older logs can lack this ID. Compare receipt times and ticks, and report
-ambiguity when those fields cannot identify a unique packet.
+Use the [passive recorder](#passive-g1-telemetry) for diagnostics. Each observation ID belongs to one subscription. Align across processes by monotonic origin on a common boot and check ticks. Several packets can share a tick.
 
 **Example.** Suppose the last body packet arrived at 1.000 s with FSM
 `501/0`. A sport packet reports `501/1` at 1.010 s. The monitor can attach
@@ -171,8 +157,7 @@ python3 g1_telemetry.py --network-interface "$ROBOT_INTERFACE" --domain-id 0 \
 The recorder opens subscribers only. It never takes authority. This separate
 process adds no extra subscriptions to the replay controller. It uses the
 same [measurement module](g1_measurement.py) and [FSM reader](g1_replay_monitor.py)
-for body snapshots. Extended body fields are also saved in replay observations
-when available. Changes to measurement code change replay fingerprints.
+for body snapshots. Changes to measurement code change replay fingerprints.
 Keep existing receipts and rehearse the new revision before any motion review.
 
 | Topic | Observed file suffix | Contents |
@@ -205,11 +190,10 @@ A closed manifest describes file completion. Inspect the outcome separately.
 - Baseline failure exits 1. Interruptions or recorder errors leave an
   incomplete manifest. Retain the directory and use a new path for a retry.
 
-### Pair with an experiment
+### Mandatory paired recording
 
 Run the recorder as an independent process in a dedicated terminal. For an
-idle inventory, Arm SDK silence is expected. For a controlled experiment add
-`--expect-arm-sdk` so missing positive-weight packets produce partial coverage.
+idle inventory, Arm SDK silence is expected. For controlled G1 runs use `--paired`. This requires the Arm SDK subscription and implies `--expect-arm-sdk`.
 The recorder subscribes to both command topics in either case. A reader
 can satisfy the [SDK publication match check](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/unitree_sdk2py/core/channel.py).
 Verify the intended robot receiver independently before pairing with a
@@ -218,14 +202,39 @@ controller's own safety feedback and logging enabled.
 
 ```sh
 python3 g1_telemetry.py --network-interface "$ROBOT_INTERFACE" --until-enter \
-  --expect-arm-sdk --output passive.traces --robot-urdf robot.urdf \
+  --paired --output passive.traces --robot-urdf robot.urdf \
   --contract-json contract.json --context-json context.json
 ```
 
-Start before acquisition and stop with Enter after the post-run window.
+Use a new local directory on the same Linux host and boot. Each controller claims one recording exclusively. Set the same
+`--domain-id` as the controller (default 0). The paired context requires
+nonempty strings for `robot_serial`, `setup`, `receiver_evidence` and
+`simulation_assets_or_gaps`. Record how the intended robot reader was
+verified. These declarations require operator review. They cannot prove
+physical identity or safety. A URDF alone cannot reproduce the environment.
+
+Wait for **Measurement ready**. In the separate controller terminal set
+
+```sh
+export LABBOOK_MEASUREMENT=/absolute/path/to/passive.traces
+```
+
+[Pairing](g1_measurement_gate.py) checks the live writer lock, advancing
+ticks, 29 populated slots, body IMU, fresh FSM and matching interface,
+domain, boot, configured serial and URDF hash. Receipt evidence must be
+at most 250 ms old. Start a new attempt after an interruption. The
+controller checks before startup, again before activation, and after
+cleanup. There is no recording bypass for hardware replay or the authority
+probe. Measurement loss during motion does not initiate a robot action.
+Follow the reviewed stop procedure. A failed final check invalidates the
+capture. Offline checks and rehearsals work without a live robot.
+
+Keep both directories. The controller bundle has an empty local observed
+file. Its measurement ID links it to the passive bundle. Stop with Enter
+after controller cleanup and the post-run window.
 Enter here ends recording only. Ctrl-C leaves an incomplete capture.
 Allow space for all raw streams. The recorder logs counts while waiting.
-Use `--seconds` for a bounded capture. Supply the exact model and reviewed
+Use `--seconds` for a standalone bounded capture. Supply the exact model and reviewed
 contract when available and use a credential-free context JSON for run ID,
 robot, firmware, support, payload, tool revisions and controller settings.
 Add `--scene-mjb` and `--scene-json` for the matching simulation scene and
@@ -238,6 +247,8 @@ the Linux boot fingerprint for cross-process alignment when available.
 ```sh
 python3 g1_telemetry_review.py passive.traces review --controller controller.traces
 ```
+
+For paired review, exit 2 signals gaps such as partial coverage or differing command payloads. Review the report before drawing conclusions. For aligned replay use [the export procedure](../workflows/unitree-g1-replay.md#export-physical-measurements-for-mujoco) with `--measurement passive.traces`. Legacy single-bundle exports omit that argument.
 
 Omit `--controller` for a standalone recording. Keep both bundles, controller
 events, source inputs and the external timeline. The review checks capture

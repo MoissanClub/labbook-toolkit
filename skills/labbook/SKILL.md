@@ -55,7 +55,11 @@ Record source input, commands issued, and observed state as three independent
 time series. Capture every available joint in observed state and keep its
 joint order separate from the command order.
 
-Plan independent measurement for every physical experiment. For G1 use the
+**Measurement is mandatory for every experiment.** Follow the
+[measurement principle](workflows/measurement.md) before starting. Design
+each attempt for offline reproduction, diagnosis and another iteration.
+Block control without live measurement. Keep incomplete and failed attempts.
+Use independent measurement for every physical experiment. For G1 use the
 [read-only DDS recorder](scripts/README.md#passive-g1-telemetry) in its own
 process. Review subscriber effects first. A matching recorder can satisfy
 a publisher's DDS match check. Require independent robot receiver evidence
@@ -136,7 +140,7 @@ there so monitors, traces and diagnostics share one sample. Check the
 [measurement fields and clocks](workflows/unitree-g1-replay.md#shared-g1-measurements)
 before aligning observations and mode changes.
 
-For G1 replay, inspect the background monitor's first FSM change alongside
+For G1 replay, inspect the central FSM partition and the monitor's first alert alongside
 the first successful arm-weight write, both Enter events and the controller's
 decision. A warning marks a measurement. Only the runner requests an action.
 Keep the private `.traces` directory with the event log, including failed runs.

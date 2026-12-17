@@ -192,8 +192,11 @@ def verify_log(path, plan_digest, contract_digest, duration, backend="simulation
         last = header
         for line in stream:
             last = json.loads(line)
-            if last['event'] == 'sample':
-                if any(len(last[k]) != 29 for k in ('body_measured_rad', 'body_measured_velocity_rad_s', 'body_estimated_torque_nm')):
+            if last['event'] in ('sample', 'control_target'):
+                paired = backend == 'hardware' and bool(header.get('measurement_id'))
+                if paired != (last['event'] == 'control_target') or (paired and len(last['target']) != 14):
+                    raise ValueError('Wrong controller record format.')
+                if not paired and any(len(last[k]) != 29 for k in ('body_measured_rad', 'body_measured_velocity_rad_s', 'body_estimated_torque_nm')):
                     raise ValueError(f'Incomplete 29-joint {backend} sample.')
                 count += 1
                 if last['phase'] == 'replay':
@@ -272,7 +275,7 @@ def rehearsal_reference(log, root):
 
 def replay_engines(config):
     engines = dict(config["runner_sha256"])
-    for name in ("g1_measurement.py", "g1_replay_monitor.py", "g1_replay_capture.py", "trace_bundle.py",
+    for name in ("g1_measurement_gate.py", "g1_measurement.py", "g1_replay_monitor.py", "g1_replay_capture.py", "trace_bundle.py",
                  "replay_core.py", "embodiment_profile.py"):
         engines.setdefault(name, sha(TOOLS / name))
     return engines
@@ -499,7 +502,7 @@ def run(args, *, verify_only=False, host_lock_held=False):
         else:
             write_json(archive_root / (log.stem + '.completion.json'),
                        dict(samples=count, plan_sha256=plan_hash, last_source_s=duration, normal_release=True))
-            print(f'Physical replay completed with {count} whole-body samples and normal release.', flush=True)
+            print(f'Controller completed {count} targets and normal release. Independent measurement review pending.', flush=True)
 
 
 def review_matching_setups(pending):

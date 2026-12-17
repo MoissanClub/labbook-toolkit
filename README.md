@@ -64,6 +64,10 @@ Drive settings are preserved. Restart the agent after either operation.
 
 For the first pilot, verify from a fresh session that one run's manifest leads to the original video and telemetry and that both cover the event you intend to analyze.
 
+### Mandatory measurement
+
+Every experiment must leave evidence for reproduction and iteration, including failed attempts. The [measurement principle](skills/labbook/workflows/measurement.md) defines what the recorder and each experiment own.
+
 ### Read-only G1 measurement
 
 The [passive recorder](skills/labbook/scripts/README.md#passive-g1-telemetry)
@@ -104,7 +108,7 @@ python3 skills/labbook/scripts/replay_unitree_g1.py prepare \
 On the robot host, use the reviewed Arm SDK checkout, an approved hardware
 contract tied to the exact plan and URDF, and a reviewed Damping command.
 Rehearse the operator controls and audible English prompts with actuation
-disabled before authorizing hardware motion.
+disabled before authorizing hardware motion. Start the [mandatory paired recorder](skills/labbook/scripts/README.md#mandatory-paired-recording) first. Set `LABBOOK_MEASUREMENT` to its live directory in the controller terminal. A recorder alone cannot authorize motion.
 
 ```sh
 python3 skills/labbook/scripts/replay_unitree_g1.py execute \

@@ -1,5 +1,7 @@
 # Pre-Lab
 
+Apply the [measurement principle](measurement.md). Define mandatory channels, a recorder readiness check, pre/post windows, loss procedure, simulation inputs and a testable comparison for every attempt.
+
 Create or update the [plan](notebook.md#record-a-plan) in `plans/`. Keep proposed work out of dated execution folders. Split independently gated tests into separate plans.
 
 Goal: maximize information gained during scarce physical robot access.

@@ -1,5 +1,7 @@
 # Post-Lab
 
+Apply the [measurement review](measurement.md#after-every-attempt) even to read-only checks and failures. Document reproduction, first divergence, evidence gaps and the next test.
+
 Review [execution records](notebook.md#record-execution) in place. Update the originating plan and put follow-up protocols under `plans/`. Check the layout before committing.
 
 This is the primary deep-review phase.

@@ -70,6 +70,8 @@ def test_mujoco_cli_writes_three_traces_with_common_clock(tmp_path, monkeypatch)
     main()
     manifest = json.loads((bundle / "trace_manifest.json").read_text())
     assert manifest["clock_id"] == "simulation"
+    assert (bundle/"scene.mjb").stat().st_size > 0
+    assert json.loads((bundle/"scene.json").read_text())["state_spec"] == "mjSTATE_INTEGRATION"
     assert manifest["command_joint_order"] == ["arm"]
     assert [joint["name"] for joint in manifest["observed_joint_layout"]] == ["arm", "leg"]
 

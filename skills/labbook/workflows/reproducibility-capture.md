@@ -1,5 +1,7 @@
 # Capture a reproducible simulation or physical run
 
+Follow the [measurement principle](measurement.md) for every attempt. Retain the original evidence when iterating.
+
 Use the [motion trace bundle](motion-traces.md) for the durable source, command, and observation datasets.
 
 Use this workflow for executions that support an experiment, a calibration,

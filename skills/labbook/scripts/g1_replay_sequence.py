@@ -13,6 +13,7 @@ from contextlib import nullcontext
 import numpy as np
 
 import replay_unitree_g1 as runner
+from g1_measurement_gate import PairedMeasurement
 from g1_replay_capture import capture_replay, save_scene
 from g1_measurement import measured_positions, sample_feedback
 from g1_replay_session import (
@@ -71,9 +72,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
         if mode_log.capture is not None:
             mode_log.capture.source_time = trace_time
         q, dq, sample = sample_feedback(robot, keys, dq_keys, begin)
-        fsm = mode_log.snapshot()
-        record("sample", phase=phase, trace_time_s=trace_time, fsm=fsm,
-               host_command_started_s=command_started, target=target.tolist(), **sample)
+        mode_log.target(phase, trace_time, command_started, target, sample)
         return q, dq
 
     def replay_clock():
@@ -231,6 +230,7 @@ def play(robot, cfg, members, home, poll, log, damp, announce, read_mode):
                 time.sleep(0.05)
             else:
                 continue
+            mode_log.before_activation()
             validate_acquisition(measured_positions(robot, keys))
             if mode_log.check("acquisition") == REGULAR_STANDING:
                 record("locomotion_mode_at_acquisition", observed=REGULAR_STANDING, gesture_count=len(members),
@@ -365,6 +365,7 @@ def execute(members, output, manifest, simulated):
         validate_path(cfg, part.positions, home)
         validate_motion_limits(cfg, part.contract['motion_limits'], part.positions)
     cfg = validation['validate_contract'](first.contract, params['urdf'], not simulated)
+    measurement = None if simulated else PairedMeasurement(cfg, first.contract)
     if simulated:
         cfg.domain_id = 90 + int(manifest['sequence_sha256'][:8], 16) % 128
         class StandingSimulation(validation['SimulationTransport']):
@@ -393,7 +394,7 @@ def execute(members, output, manifest, simulated):
         raise ValueError('Expected all 29 body feedback slots in order.')
     sources = [(m.label, m.times / m.stretch, m.positions) for m in members]
     with (output.open('x', buffering=1) as log,
-          capture_replay(trace_dir, urdf=params['urdf'], contracts=[m.contract for m in members],
+          capture_replay(trace_dir, measurement=measurement, urdf=params['urdf'], contracts=[m.contract for m in members],
                          keys=runner.ARM_KEYS, body_keys=[j.name+'.q' for j in joints], simulated=simulated,
                          weight_slot=g1_arm_sdk.WEIGHT_SLOT, sources=sources, event_log=output.name,
                          metadata=dict(sequence_sha256=manifest['sequence_sha256'], rehearsal=manifest.get('rehearsal'))) as capture):
@@ -403,7 +404,8 @@ def execute(members, output, manifest, simulated):
         if simulated:
             import mujoco
             environment['mujoco'] = mujoco.__version__
-        header = dict(event='header', **manifest, environment=environment, backend='simulation' if simulated else 'hardware',
+        header = dict(event='header', measurement_id=measurement.expected['measurement_id'] if measurement else None,
+                      **manifest, environment=environment, backend='simulation' if simulated else 'hardware',
                       joint_order=runner.ARM_KEYS, body_joint_order=[j.name+'.q' for j in joints],
                       urdf_sha256=first.contract['urdf_sha256'], source_clock='source_time_s',
                       position_stream='published_observed', effective_domain_id=cfg.domain_id)
@@ -442,8 +444,11 @@ def verify_capture(path, sequence_sha, backend):
                 transitions += 1
                 if index != transitions or last['target_rad'] != parts[index]['first_rad']:
                     raise ValueError('Inter-trace transition differs from the next first pose.')
-            elif event == 'sample':
-                if any(len(last[key]) != 29 for key in ('body_measured_rad','body_measured_velocity_rad_s',
+            elif event in ('sample', 'control_target'):
+                paired = backend == 'hardware' and bool(header.get('measurement_id'))
+                if paired != (event == 'control_target') or (paired and len(last['target']) != 14):
+                    raise ValueError('Wrong controller record format.')
+                if not paired and any(len(last[key]) != 29 for key in ('body_measured_rad','body_measured_velocity_rad_s',
                                                         'body_estimated_torque_nm')):
                     raise ValueError('Incomplete whole-body sample.')
                 samples += 1

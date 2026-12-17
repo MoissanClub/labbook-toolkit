@@ -309,13 +309,17 @@ def test_read_only_mode_check_waits_then_exits(monkeypatch, capsys):
     import pytest
     import g1_replay_session as session
 
-    reader = pytest.importorskip("g1_replay_mode", exc_type=ImportError)
+    import g1_telemetry
     modes = iter([(1, 0), (501, 1), (501, 0)])
-    monkeypatch.setattr(reader, "sport_mode_reader", lambda cfg: nullcontext(lambda: next(modes)))
+    def record(path, interface, domain, seconds, mode_check):
+        assert path == "new.traces" and interface == "test"
+        mode_check(lambda: next(modes))
+        return {"outcome": "coverage_passed"}
+    monkeypatch.setattr(g1_telemetry, "record", record)
     monkeypatch.setattr(REPLAY, "keyboard", lambda: nullcontext(lambda: ""))
     monkeypatch.setattr(REPLAY, "speech_program", lambda: None)
     monkeypatch.setattr(session.time, "sleep", lambda seconds: None)
-    REPLAY.check_mode(SimpleNamespace(network_interface="test", domain_id=0))
+    REPLAY.check_mode(SimpleNamespace(network_interface="test", domain_id=0, output="new.traces"))
     output = capsys.readouterr().out
     assert output.index("Use the controller") < output.index("stationary standing") < output.index("PASS:")
 

@@ -1,5 +1,7 @@
 # In-Lab
 
+[Measurement is mandatory](measurement.md). Start the recorder first, verify fresh data before control, preserve post-run evidence and flag any interruption. Keep emergency controls independent.
+
 At the first actual attempt, follow [record execution](notebook.md#record-execution). Pin the plan revision. Record a read-only diagnostic as an activity even if no run is created.
 
 Goal: preserve evidence while consuming as little operator attention as possible.

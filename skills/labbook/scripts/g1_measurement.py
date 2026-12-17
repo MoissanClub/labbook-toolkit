@@ -258,12 +258,18 @@ def sample_feedback(robot, keys, dq_keys, begin):
         feedback = robot.state
         received_at = robot.state_at - begin
         weight = robot.transport.last_active_weight
-        applied = robot.previous.tolist()
         timing = {}
         if getattr(robot.transport, "last_write_finished", None) is not None:
             timing = {"sdk_write_count": robot.transport.write_count,
                       "sdk_last_write_started_s": robot.transport.last_write_started - begin,
                       "sdk_last_write_finished_s": robot.transport.last_write_finished - begin}
+        if getattr(getattr(robot.transport, "capture", None), "measurement", None):
+            # Control reads may repeat the same DDS packet. Preserve the join keys only.
+            q = np.array([state[k] for k in keys])
+            dq = np.array([state[k] for k in dq_keys])
+            return q, dq, dict(host_observation_read_s=observed_at, robot_tick=tick,
+                               host_state_received_s=received_at, sdk_weight=weight, **timing)
+        applied = robot.previous.tolist()
         if isinstance(feedback, Observation):
             body = feedback.fields(begin)
         else:

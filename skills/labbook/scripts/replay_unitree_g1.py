@@ -12,6 +12,7 @@ import runpy
 import sys
 import xml.etree.ElementTree as ET
 
+from g1_measurement_gate import PairedMeasurement
 from g1_replay_capture import capture_replay, save_scene
 from embodiment_profile import load_profile, verify_trajectory_gates
 from g1_replay_review import review_setup, save_review
@@ -409,17 +410,19 @@ def execute(args):
     if args.mode == "check":
         print(f"Offline contract and plan checks passed for {args.stage}. Live readiness pending.")
         return
+    measurement = None if simulated else PairedMeasurement(cfg, contract)
     announce = EnglishAnnouncements(voice)
     trace_dir = getattr(args, "trace_dir", None) or args.output.with_suffix(".traces")
     slots = {f"{joint.name}.q": int(joint.value) for joint in body_joints}
     print(f"Motion traces: {trace_dir}", flush=True)
     with (keyboard() as poll, args.output.open("x", buffering=1) as log,
-          capture_replay(trace_dir, urdf=args.urdf, contracts=[contract], keys=ARM_KEYS,
+          capture_replay(trace_dir, measurement=measurement, urdf=args.urdf, contracts=[contract], keys=ARM_KEYS,
                          body_keys=list(slots), simulated=simulated, weight_slot=g1_arm_sdk.WEIGHT_SLOT,
                          sources=[source], event_log=args.output.name,
                          metadata=dict(plan_sha256=digest(raw), contract_sha256=digest(contract_raw),
                                        stretch=args.stretch)) as capture):
         log.write(json.dumps({
+            "measurement_id": measurement.expected["measurement_id"] if measurement else None,
             "event": "header", "plan_sha256": digest(raw), "contract_sha256": digest(contract_raw),
             "label": args.label, "stretch": args.stretch, "joint_order": ARM_KEYS,
             "body_joint_order": [f"{joint.name}.q" for joint in body_joints],
@@ -464,12 +467,12 @@ def execute(args):
 
 
 def check_mode(args):
-    """Exercise the acquisition mode gate using just the sport-state subscriber."""
-    from g1_replay_mode import sport_mode_reader
+    """Read-only live gate check, using the passive recorder's own FSM subscriber."""
+    from g1_telemetry import record
 
     voice = speech_program()
     announce = EnglishAnnouncements(voice) if voice else print
-    with keyboard() as poll, sport_mode_reader(args) as read_mode:
+    def check(read_mode):
         def controls(_phase):
             if poll() in {"complete", "stop"}:
                 raise KeyboardInterrupt
@@ -478,9 +481,14 @@ def check_mode(args):
             print(f"Locomotion FSM/submode {observed}, required {required}", flush=True)
 
         try:
-            wait_regular(read_mode, controls, report, announce)
+            with keyboard() as poll:
+                wait_regular(read_mode, controls, report, announce)
         except KeyboardInterrupt:
             raise SystemExit("Read-only mode check cancelled.")
+    info = record(args.output, args.network_interface, args.domain_id, seconds=None, mode_check=check)
+    if info["outcome"] == "failed_baseline":
+        raise RuntimeError("Live mode check lacks valid body or FSM evidence.")
+    print("Measurement coverage:", info["outcome"])
     print("PASS: fresh stationary Regular mode (501/0). Read-only check complete.", flush=True)
 
 
@@ -488,6 +496,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     probe = modes.add_parser("check-mode", help="Validate live Regular-mode telemetry without acquiring the arms")
+    probe.add_argument("--output", type=Path, required=True, help="New private measurement folder")
     probe.add_argument("--network-interface", required=True)
     probe.add_argument("--domain-id", type=int, default=0)
     for name in ("prepare", "template", "review", "check", "rehearse", "execute"):

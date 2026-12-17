@@ -13,7 +13,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 
-from trace_bundle import open_trace_bundle
+from trace_bundle import open_trace_bundle, save_mujoco_scene
 
 from embodiment_profile import load_profile, verify_trajectory_gates
 from replay_core import ReplayTrajectory, load_reference, load_trace, model_name
@@ -587,6 +587,7 @@ def main():
         }
         print(f"Motion traces: {trace_dir}", file=sys.stderr)
         with stream as body_log, open_trace_bundle(trace_dir, clock_id="simulation", metadata=metadata) as bundle:
+            save_mujoco_scene(mujoco, model, data, trace_dir, 1)
             bundle.replay_source(frames, clock_id="original_trace")
             compatibility_capture = full_state_capture(
                 body_log, model, data, columns, source_start=frames[0][0], mode=args.mode
@@ -595,15 +596,15 @@ def main():
             start_host = time.monotonic()
 
             def capture(phase, source_time=None, target=None, applied=None):
-                bundle.write("observed_trace", float(data.time) - start_sim, phase=phase,
-                             source_time_s=source_time, host_elapsed_s=time.monotonic() - start_host,
-                             qpos=data.qpos.tolist(), qvel=data.qvel.tolist())
+                bundle.observe_mujoco(data, start_sim, phase=phase, source_time_s=source_time,
+                                      host_elapsed_s=time.monotonic() - start_host)
                 if compatibility_capture:
                     compatibility_capture(phase, source_time, target, applied)
 
             def command(phase, values, source_sequence):
                 bundle.write("command_trace", float(data.time) - start_sim, phase=phase,
-                             source_sequence=source_sequence, mode="position_target", joint_targets=values)
+                             source_sequence=source_sequence, mode="position_target", joint_targets=values,
+                             actuator_ctrl=data.ctrl.tolist())
 
             if args.viewer:
                 from mujoco import viewer

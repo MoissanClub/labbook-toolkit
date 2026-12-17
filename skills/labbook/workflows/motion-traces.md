@@ -1,5 +1,7 @@
 # Motion trace bundles
 
+Follow the [measurement principle](measurement.md). For paired G1 runs the controller owns source input and issued commands. Its local observation file stays empty. The independent recorder owns observations. Retain both directories, their shared measurement ID and their distinct clock origins.
+
 Use the three motion datasets as the durable run record. Store the bundle
 with the run and link it from the session evidence. The shared Python writer
 is `scripts/trace_bundle.py`.

@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 
+from g1_measurement_gate import paired_origin
 from g1_replay_capture import digest
 
 
@@ -20,7 +21,7 @@ def rows(folder, name):
             yield row
 
 
-def export(folder, output, segment, max_gap_s):
+def export(folder, output, segment, max_gap_s, measurement=None):
     """Use one contiguous full-authority playback including any intervening pauses."""
     manifest = json.loads((folder / "trace_manifest.json").read_text())
     if manifest["backend"] != "g1_arm_sdk" or manifest["status"] != "closed" or manifest.get("capture_error"):
@@ -38,7 +39,26 @@ def export(folder, output, segment, max_gap_s):
     active = [i for i, r in enumerate(packets) if r["phase"] == "replay"]
     if len(active) < 2:
         raise ValueError("No usable playback interval for this segment.")
-    observations = rows(folder, "observed_trace")
+    measurement_digest = None
+    if manifest.get("measurement_id"):
+        if measurement is None:
+            raise ValueError("Supply --measurement with the independent recording")
+        path = measurement / "trace_manifest.json"
+        passive = json.loads(path.read_text())
+        offset = paired_origin(manifest, passive)
+        if (passive["summary"]["body"]["status"] not in ("received", "missing_motor_fields")
+                or passive["summary"]["fsm"]["status"] != "received"):
+            raise ValueError("Invalid independent body or FSM coverage")
+        measurement_digest = digest(path)
+        name = "observed_trace.jsonl"
+        if digest(measurement / name) != passive["sha256"][name]:
+            raise ValueError("Independent observation checksum mismatch")
+        observations = (dict(r, elapsed_s=r["elapsed_s"] - offset)
+                        for r in rows(measurement, "observed_trace"))
+    elif measurement is not None:
+        raise ValueError("Legacy controller has no independent measurement identity")
+    else:
+        observations = rows(folder, "observed_trace")
     left = right = next(observations, None)
     results = []
     initial = None
@@ -72,7 +92,7 @@ def export(folder, output, segment, max_gap_s):
             writer = csv.writer(stream)
             writer.writerow(["time_s", *keys])
             writer.writerows([row[0], *row[field]] for row in results)
-    report = dict(segment_index=segment, frames=len(results), clock_id=manifest["clock_id"],
+    report = dict(measurement_manifest_sha256=measurement_digest, segment_index=segment, frames=len(results), clock_id=manifest["clock_id"],
                   origin=manifest["origin"], manifest_sha256=digest(folder / "trace_manifest.json"),
                   first_command_s=results[0][0], last_command_s=results[-1][0],
                   initial_observation=initial, observed_joint_order=manifest["observed_joint_order"],
@@ -88,11 +108,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--measurement", type=Path)
     parser.add_argument("--segment-index", type=int, default=0)
     parser.add_argument("--max-gap-s", type=float, required=True)
     args = parser.parse_args()
     try:
-        report = export(args.bundle, args.output, args.segment_index, args.max_gap_s)
+        report = export(args.bundle, args.output, args.segment_index, args.max_gap_s, args.measurement)
     except (OSError, KeyError, ValueError, IndexError) as error:
         parser.error(str(error))
     print(f"Exported {report['frames']} aligned position frames to {args.output}")

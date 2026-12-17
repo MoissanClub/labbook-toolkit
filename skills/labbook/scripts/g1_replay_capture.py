@@ -18,26 +18,18 @@ def digest(path):
 
 
 def save_scene(sim, directory):
-    """Called on the simulation thread after reset, before the first physics step."""
-    import numpy as np
-
-    mj, model, data = sim.mj, sim.model, sim.data
-    mj.mj_saveModel(model, str(directory / "scene.mjb"), None)
-    spec = mj.mjtState.mjSTATE_INTEGRATION
-    initial = np.empty(mj.mj_stateSize(model, spec))
-    mj.mj_getState(model, data, initial, spec)
-    scene = dict(mujoco=mj.__version__, timestep_s=float(model.opt.timestep),
-                 gravity=model.opt.gravity.tolist(), integrator=int(model.opt.integrator),
-                 substeps=int(sim.substeps), initial_time_s=float(data.time),
-                 state_spec="mjSTATE_INTEGRATION", initial_state=initial.tolist(),
-                 qpos=data.qpos.tolist(), qvel=data.qvel.tolist())
-    (directory / "scene.json").write_text(json.dumps(scene, allow_nan=False) + "\n")
+    from trace_bundle import save_mujoco_scene
+    save_mujoco_scene(sim.mj, sim.model, sim.data, directory, sim.substeps)
 
 
 class ReplayCapture:
     """Copy mutable packet fields at the transport boundary. One writer owns the files."""
 
-    def __init__(self, bundle, slots, weight_slot):
+    def __init__(self, bundle, slots, weight_slot, measurement=None):
+        self.measurement = measurement
+        if measurement:
+            bundle.manifest.update(measurement.expected, observation_owner="independent_dds",
+                                   measurement_review="pending")
         self.bundle = bundle
         self.slots = slots
         self.weight_slot = weight_slot
@@ -65,6 +57,12 @@ class ReplayCapture:
             self.bundle.manifest["host_timing"] = self.timing
             if self.error is not None:
                 self.bundle.manifest["capture_error"] = self.error
+            if self.measurement:
+                try:
+                    self.measurement.check()
+                except RuntimeError as error:
+                    self.bundle.manifest["measurement_error"] = str(error)
+                    self.error = self.error or str(error)
         if self.error is not None:
             raise RuntimeError(f"Replay measurement failed: {self.error}")
 
@@ -75,6 +73,8 @@ class ReplayCapture:
             self.error = "Trace writer queue overflow. Capture is incomplete."
 
     def observation(self, sample):
+        if self.measurement:
+            raise RuntimeError("Independent recorder owns physical observations")
         self._put("observed_trace", sample.received, dict(
             phase=self.phase, segment_index=self.segment, _sample=sample))
 
@@ -107,7 +107,7 @@ class ReplayCapture:
 
 @contextmanager
 def capture_replay(directory, *, urdf, contracts, sources, keys, body_keys, simulated, weight_slot,
-                   event_log, metadata):
+                   event_log, metadata, measurement=None):
     """Archive original, unstretched plan frames and the settings used to execute them."""
     slots = [body_keys.index(key) for key in keys]
     if len(body_keys) != 29 or len(set(body_keys)) != 29 or len(set(slots)) != 14:
@@ -123,6 +123,8 @@ def capture_replay(directory, *, urdf, contracts, sources, keys, body_keys, simu
                 limitations=["SDK writes do not confirm actuator application",
                              "No measured world translation, foot contact or stock controller state",
                              "URDF alone does not describe external assets, support or ground contacts"])
+    if measurement:
+        info.update(measurement.expected, observation_elapsed_basis="independent_host_callback_monotonic")
     if simulated:
         info["limitations"].append("SDK rehearsal fills arm slots only. Use qpos/qvel for simulated state.")
     with open_trace_bundle(directory, clock_id="host_monotonic", metadata=info) as bundle:
@@ -136,7 +138,7 @@ def capture_replay(directory, *, urdf, contracts, sources, keys, body_keys, simu
                 bundle.write("source_input", None, source_clock_id="original_plan_elapsed",
                              segment_index=index, label=label, source_time_s=float(timestamp),
                              joint_positions=list(values))
-        recorder = ReplayCapture(bundle, slots, weight_slot)
+        recorder = ReplayCapture(bundle, slots, weight_slot, measurement)
         try:
             with recorder.recording():
                 yield recorder

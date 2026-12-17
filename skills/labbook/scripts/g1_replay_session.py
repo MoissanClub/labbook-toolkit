@@ -128,7 +128,8 @@ class HandoffTransport:
     def connect(self, config, callback):
         if self.compact_feedback or self.monitor is not None or self.capture is not None:
             measurement = self.measurement or G1Measurement(
-                time.monotonic(), self.monitor, monitor=self.monitor, recorder=self.capture)
+                time.monotonic(), self.monitor, monitor=self.monitor,
+                recorder=None if getattr(self.capture, "measurement", None) else self.capture)
 
             def receive(message):
                 state = measurement.receive(message, getattr(self.transport, "sim", None))
@@ -308,7 +309,23 @@ class ModeLog:
             robot.transport.monitor = self.monitor
         if self.monitor is not None or self.capture is not None:
             robot.transport.measurement = G1Measurement(
-                self.begin, self.reader, monitor=self.monitor, recorder=self.capture)
+                self.begin, self.reader, monitor=self.monitor, recorder=None if self.paired else self.capture)
+
+    @property
+    def paired(self):
+        return getattr(self.capture, "measurement", None)
+
+    def before_activation(self):
+        if self.paired:
+            self.paired.check()
+
+    def target(self, phase, trace_time, started, target, sample):
+        fields = dict(phase=phase, trace_time_s=trace_time,
+                      host_command_started_s=started, target=target.tolist())
+        if self.paired:
+            self.record("control_target", **fields, **sample)
+        else:
+            self.record("sample", **fields, fsm=self.snapshot(), **sample)
 
     def update(self, phase=None, *, quiet=False):
         """Run on the controller thread, without blocking the SDK callback."""
@@ -330,7 +347,11 @@ class ModeLog:
         if dropped:
             self.record("monitor_overflow", dropped=dropped, phase=self.phase)
         for event, fields in events:
-            self.record(event, **fields)
+            if self.paired:
+                fields = {k: fields[k] for k in ("phase", "fsm", "sdk_weight", "sdk_write_finished_s",
+                          "robot_tick", "host_state_received_s") if k in fields}
+            if not self.paired or event != "locomotion_mode_change":
+                self.record(event, **fields)
             if event != "locomotion_mode_change" or fields["phase"] in (
                     "readiness", "await_acquisition", "acquisition"):
                 continue
@@ -422,9 +443,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
         if mode_log.capture is not None:
             mode_log.capture.source_time = trace_time
         q, dq, sample = sample_feedback(robot, keys, dq_keys, begin)
-        fsm = mode_log.snapshot()
-        record("sample", phase=phase, trace_time_s=trace_time, fsm=fsm,
-               host_command_started_s=command_started, target=target.tolist(), **sample)
+        mode_log.target(phase, trace_time, command_started, target, sample)
         return q, dq
 
     def replay_clock():
@@ -583,6 +602,7 @@ def run(robot, cfg, keys, times, positions, poll, log, damp, announce, stretch, 
                 time.sleep(0.05)
             else:
                 continue
+            mode_log.before_activation()
             validate_acquisition(measured_positions(robot, keys))
             if mode_log.check("acquisition") == REGULAR_STANDING:
                 record("locomotion_mode_at_acquisition", observed=REGULAR_STANDING)

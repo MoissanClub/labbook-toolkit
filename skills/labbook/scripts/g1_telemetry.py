@@ -16,6 +16,7 @@ import time
 
 from g1_measurement import (G1Measurement, MOTOR_FIELDS, imu_fields, lowcmd_fields,
                             odometry_fields, arm_sdk_fields, lowstate_envelope)
+from g1_measurement_gate import MAX_AGE, MeasurementPublisher
 from g1_replay_monitor import SportModeReader
 from trace_bundle import host_clock_origin, open_trace_bundle
 
@@ -176,6 +177,7 @@ class PassiveCapture:
         self.lock = Lock()
         self.failed = Event()
         self.running = False
+        self.publisher = None
         self.errors = []
         self.worker = Thread(target=self.write, name="passive-g1-writer")
 
@@ -225,12 +227,18 @@ class PassiveCapture:
                 else:
                     data = dict(sequence=stats.count, elapsed_s=t, **row)
                     self.files[key].write(json.dumps(data, allow_nan=False) + "\n")
+                    if self.publisher and key == "fsm":
+                        self.files[key].flush()
+                previous = stats.previous
                 stats.update(key, t, row)
+                if (self.publisher and key == "body" and previous is not None
+                        and previous < stats.previous and self.running and not self.failed.is_set()):
+                    self.publisher.advance(self.metrics, row, self.begin)
             except Exception as exc:
                 self.fail(key, exc)
                 return
 
-    def run(self, seconds, wait=None):
+    def run(self, seconds, wait=None, mode_check=None):
         self.begin = time.monotonic()
         self.worker.start()
         try:
@@ -240,11 +248,25 @@ class PassiveCapture:
                 self.bundle.manifest["started_utc"] = datetime.now(timezone.utc).isoformat()
                 self.measurement = G1Measurement(self.begin, self.reader)
                 self.running = True
-            if seconds is None:
+            if mode_check:
+                def read_mode():
+                    if self.failed.is_set():
+                        raise RuntimeError(self.errors[0])
+                    return self.reader()
+                mode_check(read_mode)
+                self.bundle.manifest["mode_check_s"] = time.monotonic() - self.begin
+                self.failed.wait(1.)  # Preserve a post-decision window.
+            elif seconds is None:
                 import select
                 print("Recording · Enter in this terminal closes the recorder only.", flush=True)
                 last_report = self.begin
+                warned = False
                 while not self.failed.is_set():
+                    if self.publisher and self.publisher.last is not None and not warned:
+                        if time.monotonic() - self.publisher.last > MAX_AGE:
+                            self.publisher.stale = True
+                            print("WARNING: stale measurement. Follow the reviewed loss procedure.", flush=True)
+                            warned = True
                     if time.monotonic() - last_report >= 5.:
                         print("Saved rows", {k: v.count for k, v in self.metrics.items()}, flush=True)
                         last_report = time.monotonic()
@@ -257,6 +279,8 @@ class PassiveCapture:
         finally:
             with self.lock:
                 self.running = False
+                if self.publisher:
+                    self.publisher.close()
                 end = time.monotonic() - self.begin
             # A failed writer may already have stopped with a full queue.
             while self.worker.is_alive():
@@ -285,11 +309,16 @@ ASSETS = ("robot.urdf", "scene.mjb", "scene.json", "contract.json", "context.jso
 
 
 def record(path, interface, domain=0, seconds=10., *, factory=sdk, wait=None,
-           expect_arm_sdk=False, assets=None):
+           expect_arm_sdk=False, assets=None, paired=False, mode_check=None):
     if not interface.strip() or (seconds is not None and
                                  (not math.isfinite(seconds) or not 1 <= seconds <= 3600)):
         raise ValueError("Specify a network interface and 1–3600 seconds or interactive recording")
     assets = assets or {}
+    if paired:
+        if (factory is not sdk or seconds is not None
+                or not {"robot.urdf", "context.json"} <= set(assets)):
+            raise ValueError("--paired needs live DDS, --until-enter, --robot-urdf and --context-json")
+        expect_arm_sdk = True
     if not set(assets) <= set(ASSETS):
         raise ValueError("Unknown replay asset")
     if "contract.json" in assets and "robot.urdf" in assets:
@@ -339,7 +368,12 @@ def record(path, interface, domain=0, seconds=10., *, factory=sdk, wait=None,
                             raise
                 if info["subscription_errors"]:
                     print("Subscription errors", info["subscription_errors"], flush=True)
-                capture.run(seconds, wait)
+                if paired:
+                    if "arm_sdk" in info["subscription_errors"]:
+                        raise RuntimeError("Paired capture requires the Arm SDK subscription.")
+                    capture.publisher = MeasurementPublisher(path, info)
+                    stack.callback(capture.publisher.close)
+                capture.run(seconds, wait, mode_check)
             info["sha256"] = {name: checksum(path / name) for name in
                               (*info["streams"].values(), *parts.values(), *assets)}
         except BaseException as exc:
@@ -354,7 +388,7 @@ def record(path, interface, domain=0, seconds=10., *, factory=sdk, wait=None,
                                                 or arm["details"].get("partial_weight", 0))
         if "fsm" not in good or results["body"]["status"] not in ("received", "missing_motor_fields"):
             info["outcome"] = "failed_baseline"
-        elif (not {"body", "torso", "lowcmd"} <= good or not good.intersection(("odom", "odom_lf"))
+        elif ((paired and capture.publisher.last is None) or info.get("measurement_interruptions") or not {"body", "torso", "lowcmd"} <= good or not good.intersection(("odom", "odom_lf"))
               or arm["status"] not in ("silent", "received")
               or (expect_arm_sdk and not info["arm_sdk_active_observed"])):
             info["outcome"] = "partial"
@@ -382,6 +416,7 @@ def main():
     length = parser.add_mutually_exclusive_group()
     length.add_argument("--seconds", type=float, default=10.)
     length.add_argument("--until-enter", action="store_true", help="Stop recording on Enter in a dedicated terminal")
+    parser.add_argument("--paired", action="store_true", help="Provide live evidence for a physical controller")
     parser.add_argument("--expect-arm-sdk", action="store_true", help="Report partial if no active arm traffic")
     for name in ASSETS:
         parser.add_argument("--" + name.replace(".", "-"), dest=name, type=Path,
@@ -395,7 +430,7 @@ def main():
     assets = {name: vars(args)[name] for name in ASSETS if vars(args)[name]}
     return report(record(args.output, args.network_interface, args.domain_id,
                          None if args.until_enter else args.seconds,
-                         expect_arm_sdk=args.expect_arm_sdk, assets=assets))
+                         expect_arm_sdk=args.expect_arm_sdk, assets=assets, paired=args.paired))
 
 
 if __name__ == "__main__":

@@ -134,6 +134,32 @@ def test_transport_capture_and_mujoco_export(tmp_path, monkeypatch):
     for name, values in [("commands", [0., .1, .2]), ("observed", [.025, .035, .045])]:
         with (out / (name+".csv")).open() as stream:
             assert [float(r[ARM_KEYS[0]]) for r in csv.DictReader(stream)] == pytest.approx(values)
+    # New paired capture has a separate receipt clock origin and no local observation rows.
+    independent = tmp_path / "passive"
+    independent.mkdir()
+    body = independent / "observed_trace.jsonl"
+    body.write_text("".join(json.dumps(dict(r, elapsed_s=r["elapsed_s"] + 2.)) + "\n"
+                            for r in map(json.loads, (copy/"observed_trace.jsonl").read_text().splitlines())))
+    (copy/"observed_trace.jsonl").write_bytes(b"")
+    manifest.update(measurement_id="paired", boot_sha256="boot", network_interface="mock",
+                    domain_id=0, robot_serial="test")
+    manifest["sha256"]["observed_trace.jsonl"] = digest(copy/"observed_trace.jsonl")
+    manifest["sample_counts"]["observed_trace"] = 0
+    (copy/"trace_manifest.json").write_text(json.dumps(manifest))
+    passive = dict(manifest, backend="g1_passive_dds", measurement_interruptions=0, duration_s=3.,
+                   summary={"body": {"status": "received"}, "fsm": {"status": "received"}},
+                   host_monotonic_origin_s=manifest["host_monotonic_origin_s"] - 2.,
+                   sha256={body.name: digest(body)})
+    (independent/"trace_manifest.json").write_text(json.dumps(passive))
+    with pytest.raises(ValueError, match="--measurement"):
+        export(copy, tmp_path/"missing", 0, .05)
+    export(copy, tmp_path/"paired", 0, .05, independent)
+    with (tmp_path/"paired"/"observed.csv").open() as stream:
+        assert [float(r[ARM_KEYS[0]]) for r in csv.DictReader(stream)] == pytest.approx([.025,.035,.045])
+    passive["measurement_id"] = "unrelated"
+    (independent/"trace_manifest.json").write_text(json.dumps(passive))
+    with pytest.raises(ValueError, match="mismatched"):
+        export(copy, tmp_path/"wrong", 0, .05, independent)
     (copy / "command_trace.jsonl").write_text("{}")
     with pytest.raises(ValueError, match="checksum"):
         export(copy, tmp_path/"corrupt", 0, .05)

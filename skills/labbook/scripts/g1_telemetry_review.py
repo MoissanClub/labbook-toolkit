@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import struct
 
+from g1_measurement_gate import paired_origin
 from g1_telemetry import ASSETS, BODY, TOPICS, checksum
 from trace_bundle import STREAMS
 
@@ -42,6 +43,11 @@ def command_signature(row):
 def compare_controller(folder, root, meta):
     """Compare payload order without assuming identical clocks or assigning a publisher."""
     controller = json.loads((folder / "trace_manifest.json").read_text())
+    paired = controller.get("measurement_id") or meta.get("measurement_id")
+    if paired:
+        paired_origin(controller, meta)
+        if not {"source_input.jsonl", "command_trace.jsonl", "observed_trace.jsonl"} <= set(controller.get("sha256", {})):
+            raise ValueError("Missing controller trace checksums")
     if controller["command_joint_order"] != list(BODY[15:]):
         raise ValueError("Controller arm order differs from the G1-29 mapping")
     hashes = {p.name: checksum(p) for p in folder.iterdir() if p.is_file()}
@@ -70,7 +76,7 @@ def compare_controller(folder, root, meta):
             min_delay = delay if min_delay is None else min(min_delay, delay)
             max_delay = delay if max_delay is None else max(max_delay, delay)
     equal = mismatch is None and compared > 0
-    return dict(controller_status=controller["status"], controller_files_sha256=hashes,
+    return dict(measurement_id=paired, controller_status=controller["status"], controller_files_sha256=hashes,
                 controller_packets=controller["sample_counts"]["command_trace"],
                 observed_packets=meta["summary"]["arm_sdk"]["samples"],
                 first_divergent_index=mismatch, same_ordered_arm_payloads=equal,
@@ -165,7 +171,11 @@ def main(argv=None):
     result = review(args.bundle, args.output, args.controller)
     print("Offline review saved to", args.output, "· full-weight windows:", len(result["full_weight_windows"]))
     if args.controller:
-        print("Same ordered arm payloads:", result["comparison"]["same_ordered_arm_payloads"])
+        comparison = result["comparison"]
+        print("Same ordered arm payloads:", comparison["same_ordered_arm_payloads"])
+        if (not comparison["same_ordered_arm_payloads"] or comparison["controller_status"] != "closed"
+                or not result["active_start_bracketed"] or result["capture_outcome"] != "coverage_passed"):
+            return 2
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 # Physical Unitree G1-29 arm replay
 
+For physical execution, follow [mandatory paired recording](../scripts/README.md#mandatory-paired-recording) before enabling motion. Use a fresh measurement directory per attempt. Offline checks and simulation do not require DDS measurement.
+
 Use the [motion trace bundle](motion-traces.md) for the durable source, command, and observation datasets.
 
 The tool prepares one recorded joint trajectory for the reviewed G1-29
@@ -72,14 +74,13 @@ supported and an operator at the controller. Use the network interface from
 the hardware contract.
 
 ```sh
-python3 skills/labbook/scripts/replay_unitree_g1.py check-mode --network-interface enP8p1s0
+python3 skills/labbook/scripts/replay_unitree_g1.py check-mode --network-interface enP8p1s0 --output new-mode-check.traces
 ```
 
 When starting outside stationary Regular mode, verify that the prompt reports the
 observed pair and waits. After the operator selects Regular mode and the robot
 stands still, a fresh `501/0` sample prints PASS and ends the check. If the robot
-already reports `501/0`, this tests only the acceptance path. The command opens
-only the sport-state subscriber. Arm acquisition and handback require a separate run.
+already reports `501/0`, this tests only the acceptance path. The command records passive DDS streams and checks body and FSM coverage. Arm acquisition and handback require a separate run.
 
 The operator starts the tool in an interactive terminal on the robot host.
 It uses a speech program with an English voice (`say`, `espeak-ng`,
@@ -166,7 +167,7 @@ A replay setup can specify `trace_tracking_margin_rad` in addition to the total 
 
 ### Full-body telemetry
 
-Every sampled phase writes the 29 body motor positions (`body_measured_rad`), velocities (`body_measured_velocity_rad_s`) and estimated torques (`body_estimated_torque_nm`) in the SDK motor-slot order named by `body_joint_order` in the header. The arrays, pelvis IMU quaternion (w, x, y, z), robot tick and monotonic feedback receipt time refer to the same low-state snapshot. Samples are taken at the replay logger's cadence. Existing arm targets and arm measurement arrays use the separate 14-element `joint_order`. Command authority remains confined to the arms. SDK guard faults with diagnostic context also include the joint vectors and orientation at the triggering tick.
+The independent writer records all 29 positions, velocities and estimated torques with the pelvis IMU and robot tick. The controller records its 14-joint targets, write history, gates, alerts and fault context. Use the raw FSM partition to time transitions. Older single-bundle captures can contain full feedback in each sample.
 
 Use the URDF digest in the log header when replaying measured joint positions. A full-body pose replay can show leg and waist movement and pelvis orientation. Global root translation, ground contacts and finger positions are outside this measurement set. Historical arm-only replay logs retain their original coverage.
 
@@ -223,37 +224,16 @@ bash replay-physical.sh --remaining --enable-motion
 
 ### Shared G1 measurements
 
-Use [G1Measurement](../scripts/g1_measurement.py) once per LowState stream.
-The timed SDK controller, monitor and trace writer share an immutable sample.
-The older SDK still receives its original message for compatibility. Its
-controller logs can lack a sample ID. Use the tick and receipt time for those
-logs and preserve any ambiguity.
+Both processes use the shared [decoder](../scripts/g1_measurement.py). Each has a separate subscription. The controller reads fresh state for safety. The independent recorder owns the history. An observation ID is local to one stream. Align via the two monotonic origins on the same Linux boot and check device ticks. Preserve ambiguity when several packets share a tick.
 
-- Each received packet gets a run-local `observation_id`. Join alerts to
-  `observed_trace.jsonl` with that ID. The same robot tick can repeat across
-  packets. The host receipt time is independent of controller polling.
-- Record all 29 body positions, velocities and estimated torques, pelvis
-  orientation (wxyz and roll, pitch, yaw), tick and mode bytes. The optional
-  `gyroscope` and `accelerometer` fields preserve SDK vectors when supplied.
-  Missing keys mean unavailable. Check coverage before making IMU claims.
-- The observed FSM snapshot carries the separate sport-state receipt time
-  and age. An alert can contain a newer FSM pair than the attached body's
-  observation. Preserve both. Gate decisions take a fresh snapshot.
-- SDK simulation also stores simulation time, qpos and qvel. The fixed-base
-  rehearsal can have placeholder motor slots. Use simulator state to assess
-  joint motion and retain the recorded scope limitations.
-
-For a passive diagnostic, initialize the sport reader, start the recorder,
-then use `subscribe_lowstate` with a `G1Measurement` instance. Close the
-subscriber before draining the recorder. The measurement path has no
-publisher. Keep the same three streams, leaving absent input and command
+Use [passive telemetry](../scripts/README.md#passive-g1-telemetry) for diagnostics. Preserve sensor availability and every partition. Keep absent source and command
 streams empty. The controller alone applies replay gates and stop actions.
 
 ### Distinguish a warning from a replay decision
 
 Both physical runners start the read-only monitor automatically. Its background
 thread prints changes in the FSM pair, freshness and requested arm weight.
-The controller logs changes and announces warnings at its next update, including
+The controller logs alerts and announces warnings at its next update, including
 during the approach, first-pose hold, pause, playback and return. No keyboard
 input is needed to see a change. The reader keeps transient changes between
 controller updates. `monitor_overflow` means that some events were lost.
@@ -262,9 +242,8 @@ controller updates. `monitor_overflow` means that some events were lost.
   `501/0` before activation. Both Enter events use `operator_continue` with
   distinct phases, `acquisition` and `ready_to_replay`.
 - `arm_weight_written` records a successful local write at weight zero or one.
-  `locomotion_mode_change` records when the host observed a new pair or
-  freshness status. When available these records include the latest 29-joint
-  and pelvis snapshot with its independent receipt time.
+  Inspect the passive FSM partition for the full delivered history. Legacy
+  `locomotion_mode_change` events can contain an attached body snapshot.
 - `locomotion_mode_alert` records a warning or recovery. An alert by itself
   sends no commands. A change to `501/1` does not prove that the robot stepped
   or that the authority request caused the change.
@@ -279,14 +258,12 @@ controller updates. `monitor_overflow` means that some events were lost.
 
 ### Export physical measurements for MuJoCo
 
-Keep the private event log and matching `*.traces/` folder together. The file
+Keep the controller log and bundle together with the independently archived passive folder. The file
 launcher copies the folder into the archive beside the compressed log. Keep
 the raw measurements in private evidence storage. Store a reference and
 checksum in the labbook for large bundles.
 
-The writer records original plan frames per segment, successful SDK writes
-(including the disabled handshake, hold and handoff), and every delivered
-LowState callback from connection to shutdown. SDK arm commands include
+The controller records plan frames and successful SDK writes including handshake, hold and handoff. The independent writer records every delivered LowState callback. SDK arm commands include
 targets, velocity, gains, feedforward torque and weight. Feedback includes all
 29 body joint positions, velocities, estimated torques, pelvis IMU, tick and
 the latest independently timed FSM. Inspect `trace_manifest.json` for clocks,
@@ -308,7 +285,7 @@ the largest feedback interpolation interval acceptable for the experiment.
 Here 20 ms is an example. Run from the toolkit scripts directory.
 
 ```sh
-python3 export_g1_replay.py /private/run.traces /private/aligned --segment-index 0 --max-gap-s 0.020
+python3 export_g1_replay.py /private/run.traces /private/aligned --measurement /private/passive.traces --segment-index 0 --max-gap-s 0.020
 python3 replay_joint_positions.py --model /private/matched-scene.xml --trace /private/aligned/commands.csv --reference /private/aligned/observed.csv --no-transitions --review
 ```
 
@@ -327,7 +304,9 @@ configured hashes and includes measurement, monitor and recorder code in rehears
 
 ### Inspect locomotion feedback in the replay log
 
-Each joint `sample` includes a separate `fsm` snapshot from `rt/sportmodestate`.
+Use the decision and alert records for the controller's FSM view. Paired
+hardware control targets carry timing and tick references. Older samples
+and simulation logs can include their own FSM snapshots.
 The two topics arrive independently. A recent joint sample does not establish
 the age of the mode reading. One mode update can appear in many samples.
 
